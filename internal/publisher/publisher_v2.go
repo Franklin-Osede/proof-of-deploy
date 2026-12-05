@@ -55,6 +55,8 @@ import (
 //   - A confirmation is only trusted until a different revision is desired.
 //     After that something may have been sent for it, so a rollback to the
 //     confirmed state is re-checked against the chain, never assumed.
+//   - A confirmation is what the last read showed. A read that shows anything
+//     else replaces it.
 //   - Superseded work is abandoned before it is sent, not after. A sent
 //     transaction cannot be recalled.
 //   - The chain is queried before the first Prepare, always. That is also what
@@ -389,6 +391,9 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("reading current attestation: %w", err)
 	}
+	if !onchain.Exists || onchain.Key != rev.key {
+		p.forgetConfirmed(id, rev.seq)
+	}
 	if onchain.Exists && onchain.Key == rev.key {
 		if p.recordIsOurs(rev.desired, onchain.Signature) {
 			if rev.prepared != nil && rev.sentIndex(rev.prepared) >= 0 {
@@ -593,6 +598,18 @@ func (p *PublisherV2) confirm(id [32]byte, rev workloadState) bool {
 		st.prepared = nil
 	}
 	return false
+}
+
+// forgetConfirmed drops the confirmation after a read that showed no record or
+// another revision, if seq is still the desired revision. It touches nothing
+// else and never prepares or sends by itself; it only makes the next pass read
+// the chain instead of trusting what an earlier read showed.
+func (p *PublisherV2) forgetConfirmed(id [32]byte, seq uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st, ok := p.state[id]; ok && st.seq == seq {
+		st.confirmed = nil
+	}
 }
 
 // markSent records tx as sent, if seq is still the desired revision. It

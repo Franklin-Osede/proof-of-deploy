@@ -84,12 +84,17 @@ contract are not readable by this version.
   `TestWaitReportsNonceTaken`, `TestWaitOwnMinedTxIsNotNonceTaken`,
   `TestNonceTakenStartsAFreshAttempt`, `TestNonceTakenDropsRetainedHandle`, `TestNonceTakenOnMatchingRecordRereads`
   and `TestNonceTakenAfterCachedConfirmationRereads`.
+- A confirmation cached from an earlier read was kept after a later read
+  showed another revision or no record. If the workload's own transaction then
+  reverted, nothing was left unresolved and the publisher stopped on the stale
+  confirmation, leaving the other revision (written by another transaction
+  signed by the same account) on chain until the Deployment changed. A read
+  that shows anything other than the desired revision now drops the
+  confirmation, so the chain is read again and the revision republished if
+  needed. Nothing else is cleared and nothing is prepared or sent by that step
+  alone. Covered by `TestRevertAfterCachedConfirmationRereads`.
 
 ### Known limitations
-- A revert does not drop a confirmation cached from an earlier read. With a
-  second writer using the same key, the publisher can stop with another
-  revision on chain until the Deployment changes. Found in review, not yet
-  reproduced or fixed.
 - `pod-verify` checks the Deployment's declared configuration. It does not
   confirm that the running Pods have converged to it: it does not read rollout
   status or `paused`.
