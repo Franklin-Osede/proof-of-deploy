@@ -437,12 +437,13 @@ Verify against the code before relying on this list.
   transactions are waited on again on every retry, and with the real chain
   adapter a pending one can hold the single publisher worker for up to the publish
   timeout, plus a short nonce check after it.
-- **A revert does not drop a cached confirmation.** If a revision was
-  confirmed from the chain while its own transaction was unresolved, that
-  transaction later reverts, and another transaction signed by the same account
-  writes a different revision, the publisher can stop with that other revision
-  on chain until the Deployment changes. Found in review; not reproduced in a
-  test and not fixed yet. It needs a second writer using the same key.
+- **Writes we do not track after the last read go unseen.** Any successful read that
+  does not show the desired revision with our valid signature drops a cached
+  confirmation, but if another transaction signed by the same account writes
+  after the last read and the workload's own transaction then reverts, nothing
+  reads again until the Deployment changes. This needs a second writer with the
+  same key or a transaction left over from before a restart; the planned fix is
+  a gate on transactions in flight from our account that we do not track.
 - **Chain reads are assumed to be up to date.** After a receipt is returned,
   the publisher assumes the next read of the record reflects it. That holds on a
   single node without a chain reorganisation. A load-balanced RPC endpoint can

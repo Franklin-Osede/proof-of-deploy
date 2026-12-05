@@ -55,6 +55,11 @@ import (
 //   - A confirmation is only trusted until a different revision is desired.
 //     After that something may have been sent for it, so a rollback to the
 //     confirmed state is re-checked against the chain, never assumed.
+//   - A confirmation lasts only while the chain agrees with it. A successful
+//     read that does not show the desired revision with our valid signature
+//     drops it. A confirmation can still be taken from a mined receipt (see
+//     above), and a write we do not track after the last read goes unseen
+//     until something reads again.
 //   - Superseded work is abandoned before it is sent, not after. A sent
 //     transaction cannot be recalled.
 //   - The chain is queried before the first Prepare, always. That is also what
@@ -389,8 +394,12 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("reading current attestation: %w", err)
 	}
+	ours := onchain.Exists && onchain.Key == rev.key && p.recordIsOurs(rev.desired, onchain.Signature)
+	if !ours {
+		p.forgetConfirmed(id, rev.seq)
+	}
 	if onchain.Exists && onchain.Key == rev.key {
-		if p.recordIsOurs(rev.desired, onchain.Signature) {
+		if ours {
 			if rev.prepared != nil && rev.sentIndex(rev.prepared) >= 0 {
 				if p.recheck(ctx, id, rev.prepared) == WaitNonceTaken {
 					// A transaction we do not track mined at this one's nonce,
@@ -487,6 +496,9 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	// settle it. Reconcile immediately so a lost receipt does not cost a whole
 	// backoff cycle.
 	latest, lerr := p.chain.Latest(ctx, id)
+	if lerr == nil && !(latest.Exists && latest.Key == rev.key && p.recordIsOurs(rev.desired, latest.Signature)) {
+		p.forgetConfirmed(id, rev.seq)
+	}
 	if lerr == nil && latest.Exists && latest.Key == rev.key &&
 		p.recordIsOurs(rev.desired, latest.Signature) {
 		p.log.Info("attestation recovered by reconciliation; receipt was lost",
@@ -593,6 +605,19 @@ func (p *PublisherV2) confirm(id [32]byte, rev workloadState) bool {
 		st.prepared = nil
 	}
 	return false
+}
+
+// forgetConfirmed drops the confirmation after a read that did not show the
+// desired revision with our valid signature, if seq is still the desired
+// revision. It touches nothing
+// else and never prepares or sends by itself; it only makes the next pass read
+// the chain instead of trusting what an earlier read showed.
+func (p *PublisherV2) forgetConfirmed(id [32]byte, seq uint64) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st, ok := p.state[id]; ok && st.seq == seq {
+		st.confirmed = nil
+	}
 }
 
 // markSent records tx as sent, if seq is still the desired revision. It
