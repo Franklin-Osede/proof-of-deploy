@@ -437,8 +437,8 @@ Verify against the code before relying on this list.
   transactions are waited on again on every retry, and with the real chain
   adapter a pending one can hold the single publisher worker for up to the publish
   timeout, plus a short nonce check after it.
-- **Writes we do not track after the last read go unseen.** Any read that does
-  not show the desired revision with our valid signature drops a cached
+- **Writes we do not track after the last read go unseen.** Any successful read that
+  does not show the desired revision with our valid signature drops a cached
   confirmation, but if another transaction signed by the same account writes
   after the last read and the workload's own transaction then reverts, nothing
   reads again until the Deployment changes. This needs a second writer with the
