@@ -1,0 +1,260 @@
+/*
+Copyright 2026.
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+*/
+
+package publisher
+
+import (
+	"context"
+	"errors"
+	"sync"
+	"testing"
+
+	"k8s.io/client-go/util/workqueue"
+)
+
+func TestUntrackedNonce(t *testing.T) {
+	cases := []struct {
+		name            string
+		latest, pending uint64
+		tracked         []uint64
+		want            bool
+	}{
+		{"empty range", 5, 5, nil, false},
+		{"pending behind latest", 6, 5, nil, false},
+		{"one untracked", 5, 6, nil, true},
+		{"all tracked", 5, 8, []uint64{5, 6, 7}, false},
+		{"one gap", 5, 8, []uint64{5, 7}, true},
+		{"gap at the start", 5, 8, []uint64{6, 7}, true},
+		{"gap at the end", 5, 8, []uint64{5, 6}, true},
+		// A tracked handle outside the range (evicted, or mined and not yet
+		// waited on) must not stand in for the untracked nonce in it.
+		{"tracked outside the range", 5, 6, []uint64{4}, true},
+		{"tracked outside, range covered", 5, 6, []uint64{4, 5, 9}, false},
+	}
+	for _, tc := range cases {
+		tracked := map[uint64]bool{}
+		for _, n := range tc.tracked {
+			tracked[n] = true
+		}
+		if got := untrackedNonce(tc.latest, tc.pending, tracked); got != tc.want {
+			t.Errorf("%s: untrackedNonce(%d, %d, %v) = %v, want %v",
+				tc.name, tc.latest, tc.pending, tc.tracked, got, tc.want)
+		}
+	}
+}
+
+// inFlightScript lets a test change what InFlight reports between passes.
+type inFlightScript struct {
+	mu              sync.Mutex
+	latest, pending uint64
+	err             error
+}
+
+func (s *inFlightScript) set(latest, pending uint64, err error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.latest, s.pending, s.err = latest, pending, err
+}
+
+func (s *inFlightScript) read() (uint64, uint64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.latest, s.pending, s.err
+}
+
+func zeroDelayPublisher(t *testing.T) (*PublisherV2, *fakeChain, *fakeSigner, *inFlightScript) {
+	t.Helper()
+	p, c, s := newTestPublisher(t)
+	p.queue = workqueue.NewRateLimitingQueue(workqueue.NewItemExponentialFailureRateLimiter(0, 0))
+	t.Cleanup(p.queue.ShutDown)
+	script := &inFlightScript{}
+	c.inFlight = script.read
+	return p, c, s, script
+}
+
+func confirmedKey(p *PublisherV2, id [32]byte) *RevisionKey {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st, ok := p.state[id]; ok && st.confirmed != nil {
+		k := *st.confirmed
+		return &k
+	}
+	return nil
+}
+
+// TestUntrackedInFlightBlocksPrepare: while a transaction of ours that nothing
+// tracks is in flight, no new attempt is prepared. Once the node shows the gap
+// closed, exactly one attempt is prepared and confirmed.
+func TestUntrackedInFlightBlocksPrepare(t *testing.T) {
+	p, c, _, script := zeroDelayPublisher(t)
+	rev := desired("api", 0x31, "uid-1")
+	id := mustID(t, rev)
+	ctx := context.Background()
+
+	script.set(7, 8, nil)
+	_ = p.Enqueue(rev)
+	if n := drainQueue(ctx, p, 5); n != 5 {
+		t.Fatalf("blocked workload ran %d passes, want 5 (it must stay queued)", n)
+	}
+	if c.prepares != 0 || c.sends != 0 {
+		t.Fatalf("untracked in flight: prepares %d, sends %d; want none", c.prepares, c.sends)
+	}
+	if p.queue.Len() != 1 {
+		t.Fatalf("blocked workload left the queue: length %d", p.queue.Len())
+	}
+
+	script.set(8, 8, nil)
+	drainQueue(ctx, p, 10)
+	if c.prepares != 1 || c.sends != 1 {
+		t.Fatalf("after the gap closed: prepares %d, sends %d; want 1, 1", c.prepares, c.sends)
+	}
+	if k := confirmedKey(p, id); k == nil || *k != p.revisionKey(rev) {
+		t.Fatalf("not confirmed after publishing: %v", k)
+	}
+	if p.queue.Len() != 0 {
+		t.Fatalf("queue did not drain: length %d", p.queue.Len())
+	}
+}
+
+// TestUntrackedInFlightKeepsConfirmedWorkloadReading: A is on chain and
+// matches, but something untracked is in flight. The confirmation must not
+// end the work. When that transaction turns out to have written B, A is
+// published again.
+func TestUntrackedInFlightKeepsConfirmedWorkloadReading(t *testing.T) {
+	p, c, s, script := zeroDelayPublisher(t)
+	revA := desired("api", 0x41, "uid-1")
+	revB := desired("api", 0x42, "uid-1")
+	keyA, keyB := p.revisionKey(revA), p.revisionKey(revB)
+	id := mustID(t, revA)
+	ctx := context.Background()
+	sigA := s.sign(t, p, revA)
+	c.setRecord(keyA, sigA)
+	c.onWait = func(c *fakeChain, tx PreparedTx) { c.setRecord(keyA, sigA) }
+
+	script.set(3, 4, nil)
+	_ = p.Enqueue(revA)
+	if n := drainQueue(ctx, p, 5); n != 5 {
+		t.Fatalf("workload ran %d passes while blocked, want 5 (it must keep being processed)", n)
+	}
+	if p.queue.Len() != 1 {
+		t.Fatalf("confirmed workload left the queue while untracked work was in flight: length %d", p.queue.Len())
+	}
+	if c.prepares != 0 {
+		t.Fatalf("A matched on chain but was prepared %d time(s)", c.prepares)
+	}
+	// Re-enqueueing the same revision is not dropped as confirmed either.
+	_ = p.Enqueue(revA)
+
+	// The untracked transaction mines: it wrote B.
+	c.setRecord(keyB, s.sign(t, p, revB))
+	script.set(4, 4, nil)
+	drainQueue(ctx, p, 10)
+
+	onchain, _ := c.Latest(ctx, id)
+	if !onchain.Exists || onchain.Key != keyA {
+		t.Fatalf("Deployment is A but the chain holds %+v after the gap closed", onchain.Key)
+	}
+	if c.prepares != 1 {
+		t.Fatalf("prepares %d, want exactly 1", c.prepares)
+	}
+	if p.queue.Len() != 0 {
+		t.Fatalf("queue did not drain: length %d", p.queue.Len())
+	}
+}
+
+// TestTrackedInFlightDoesNotBlock: our own sent handle is pending and its
+// nonce is the in-flight range. That blocks neither another workload's prepare
+// nor a confirmation from ending the work.
+func TestTrackedInFlightDoesNotBlock(t *testing.T) {
+	p, c, _, script := zeroDelayPublisher(t)
+	revX := desired("x", 0x51, "uid-x")
+	revY := desired("y", 0x52, "uid-y")
+	ctx := context.Background()
+
+	// X is sent at nonce 0 and stays pending.
+	c.waitOut = WaitUnknown
+	_ = p.Enqueue(revX)
+	drainQueue(ctx, p, 1)
+	if c.prepares != 1 || c.sends != 1 {
+		t.Fatalf("setup: X not sent: prepares %d, sends %d", c.prepares, c.sends)
+	}
+	script.set(0, 1, nil)
+
+	// Y is prepared although nonce 0 is in flight: it is X's.
+	_ = p.Enqueue(revY)
+	drainQueue(ctx, p, 2)
+	if c.prepares != 2 {
+		t.Fatalf("Y was not prepared while only our tracked X was in flight: prepares %d", c.prepares)
+	}
+
+	// Both mine. Each pass reads the nonces before its own transaction mines,
+	// so its own nonce is in flight then; it is tracked, so the confirmation
+	// ends the work. latest moves past a nonce only once it has mined.
+	script.set(0, 2, nil)
+	mined := map[uint64]bool{}
+	c.onWait = func(_ *fakeChain, tx PreparedTx) {
+		mined[tx.Nonce()] = true
+		latest := uint64(0)
+		for mined[latest] {
+			latest++
+		}
+		script.set(latest, 2, nil)
+	}
+	c.waitOut = WaitMinedSuccess
+	drainQueue(ctx, p, 10)
+	if p.queue.Len() != 0 {
+		t.Fatalf("queue did not drain: length %d", p.queue.Len())
+	}
+	for _, rev := range []Desired{revX, revY} {
+		if k := confirmedKey(p, mustID(t, rev)); k == nil || *k != p.revisionKey(rev) {
+			t.Fatalf("%s not confirmed", rev.Label)
+		}
+	}
+	if c.prepares != 2 {
+		t.Fatalf("prepares %d, want 2", c.prepares)
+	}
+}
+
+// TestInFlightErrorFailsClosed: when the nonces cannot be read, nothing new is
+// prepared and a matching record does not finish the work.
+func TestInFlightErrorFailsClosed(t *testing.T) {
+	p, c, s, script := zeroDelayPublisher(t)
+	rev := desired("api", 0x61, "uid-1")
+	id := mustID(t, rev)
+	ctx := context.Background()
+	script.set(0, 0, errors.New("rpc down"))
+
+	_ = p.Enqueue(rev)
+	drainQueue(ctx, p, 5)
+	if c.prepares != 0 || c.sends != 0 {
+		t.Fatalf("InFlight failed but prepares %d, sends %d", c.prepares, c.sends)
+	}
+	if p.queue.Len() != 1 {
+		t.Fatalf("workload left the queue: length %d", p.queue.Len())
+	}
+
+	c.setRecord(p.revisionKey(rev), s.sign(t, p, rev))
+	drainQueue(ctx, p, 5)
+	if p.queue.Len() != 1 {
+		t.Fatalf("matching record finished the work although InFlight failed: queue length %d", p.queue.Len())
+	}
+	if k := confirmedKey(p, id); k != nil {
+		t.Fatalf("confirmation kept although InFlight failed: %v", k)
+	}
+	if c.prepares != 0 {
+		t.Fatalf("prepares %d, want 0", c.prepares)
+	}
+}
