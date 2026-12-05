@@ -258,3 +258,64 @@ func TestInFlightErrorFailsClosed(t *testing.T) {
 		t.Fatalf("prepares %d, want 0", c.prepares)
 	}
 }
+
+// TestRollbackDuringBlockedPassDoesNotConfirm (found in the T6 review): an
+// untracked transaction (B, left over from a restart) is in flight and A is on
+// chain. While a pass for A is blocked, the Deployment flips to B and back to
+// A, so A is desired again under a newer sequence. The blocked pass must not
+// leave A confirmed: once B mines, the chain must end on A again.
+func TestRollbackDuringBlockedPassDoesNotConfirm(t *testing.T) {
+	p, c, s := newTestPublisher(t)
+	p.queue = workqueue.NewRateLimitingQueue(workqueue.NewItemExponentialFailureRateLimiter(0, 0))
+	defer p.queue.ShutDown()
+	revA := desired("api", 0x11, "uid-1")
+	revB := desired("api", 0x22, "uid-1")
+	keyA, keyB := p.revisionKey(revA), p.revisionKey(revB)
+	id := mustID(t, revA)
+	ctx := context.Background()
+	sigA, sigB := s.sign(t, p, revA), s.sign(t, p, revB)
+
+	c.setRecord(keyA, sigA)
+	var mu sync.Mutex
+	calls, mined := 0, false
+	c.inFlight = func() (uint64, uint64, error) {
+		mu.Lock()
+		calls++
+		first, done := calls == 1, mined
+		mu.Unlock()
+		if first {
+			// The flip happens after this pass sampled the nonces and before
+			// it can confirm.
+			_ = p.Enqueue(revB)
+			_ = p.Enqueue(revA)
+		}
+		if done {
+			return 1, 1, nil
+		}
+		return 0, 1, nil // nonce 0 is in flight and nothing tracks it
+	}
+	_ = p.Enqueue(revA)
+	for i := 0; i < 3; i++ {
+		drainQueue(ctx, p, 10)
+	}
+	if c.prepares != 0 {
+		t.Fatalf("prepared %d transaction(s) while an untracked one was in flight", c.prepares)
+	}
+
+	// B mines and the gap closes.
+	c.setRecord(keyB, sigB)
+	mu.Lock()
+	mined = true
+	mu.Unlock()
+	c.sendOut, c.waitOut = SendAccepted, WaitMinedSuccess
+	c.onWait = func(c *fakeChain, _ PreparedTx) { c.setRecord(keyA, sigA) }
+	for i := 0; i < 5; i++ {
+		drainQueue(ctx, p, 10)
+	}
+	oc, err := c.Latest(ctx, id)
+	holdsA := err == nil && oc.Exists && oc.Key == keyA && p.recordIsOurs(revA, oc.Signature)
+	if !holdsA || p.queue.Len() != 0 {
+		t.Fatalf("after a rollback during a blocked pass and B mining, the chain holds A: %v (B: %v), queued %d",
+			holdsA, err == nil && oc.Exists && oc.Key == keyB, p.queue.Len())
+	}
+}

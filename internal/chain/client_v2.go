@@ -315,9 +315,10 @@ func (p *PreparedPublish) Nonce() uint64 {
 }
 
 // Nonces reads this client's account nonce at the latest block, then its
-// pending nonce. The account's transactions the node knows to be in flight hold
-// exactly the nonces in [latest, pending). Pending is this node's mempool view
-// only.
+// pending nonce. The account's executable transactions in this node's mempool
+// hold the nonces in [latest, pending). A transaction queued behind a nonce gap
+// does not move the pending nonce, and one held only by another node is not
+// seen.
 func (c *ClientV2) Nonces(ctx context.Context) (latest, pending uint64, err error) {
 	if c.auth == nil {
 		return 0, 0, fmt.Errorf("chain: client is read-only; no signing key configured")

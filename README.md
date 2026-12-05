@@ -213,7 +213,8 @@ and redistributing its address to every consumer.
 | Situation | Behavior |
 |---|---|
 | Rollout in progress | Not attested until converged. The operator never slows the rollout. If it never converges, there is no attestation and no specific alarm. |
-| Operator restart | Publisher state is in memory and is lost. On restart the informer relists and every converged Deployment is re-enqueued; the publisher reads the chain first and does not republish a record that already matches and verifies. A transaction still pending at restart is no longer tracked, but the node still reports its nonce as in flight from our account. While it does, the publisher prepares nothing new and keeps reading the chain instead of stopping on a matching record; once it mines, the next read decides, and the current revision is republished if needed (`TestRestartWithPendingSupersededTx`, against a node). This relies on the node's mempool view: see Known gaps. |
+| Operator restart | Publisher state is in memory and is lost. On restart the informer relists and every converged Deployment is re-enqueued; the publisher reads the chain first and does not republish a record that already matches and verifies. A transaction still pending at restart is no longer tracked, but the node still reports its nonce as in flight from our account, as long as it
+is executable in that node's mempool. While it does, the publisher prepares nothing new and keeps reading the chain instead of stopping on a matching record; once it mines, the next read decides, and the current revision is republished if needed (`TestRestartWithPendingSupersededTx`, against a node). This relies on the node's mempool view: see Known gaps. |
 | Two replicas, `--leader-elect` | Only the leader publishes. `config/manager/manager.yaml` runs one replica with `--leader-elect` set. |
 | Two replicas, no leader election | Both observe, sign, and publish: duplicate gas and nonce contention. The binary defaults to `--leader-elect=false`; safety depends on the entry point. |
 | KMS throttled or IAM denied | Retried with 1s–5m backoff, indefinitely. **Liveness and readiness stay green.** A permanently broken attestor looks healthy. |
@@ -450,8 +451,9 @@ Verify against the code before relying on this list.
   `TestTrackedInFlightDoesNotBlock`, `TestInFlightErrorFailsClosed` and
   `TestNoncesReportsPending`. What remains: an untracked transaction that never
   mines blocks all publishing until it mines or leaves the mempool, and there is
-  no fee bumping. The pending nonce is one node's mempool view, so a transaction
-  that node does not hold is not seen. Each pass costs two extra RPC reads. A
+  no fee bumping. The pending nonce is one node's mempool view and counts only executable
+  transactions: one queued behind a nonce gap, or held only by another node, is
+  not seen. Each pass costs two extra RPC reads. A
   workload that is already idle is not woken by a later untracked transaction,
   so a second writer's write to an idle workload's record goes unseen until the
   Deployment changes or the operator restarts. A restart re-enqueues every

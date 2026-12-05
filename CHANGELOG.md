@@ -102,9 +102,10 @@ contract are not readable by this version.
   and its pending nonce (`ClientV2.Nonces`) before reading the record. If a
   nonce in that range is held by no sent transaction we track, or the read
   fails, no new attempt is prepared (resending an existing one is still
-  allowed), and a confirmation does not end the work: it is dropped, and the
-  workload stays in the rate-limited queue and reads the chain again until the
-  node shows nothing untracked in flight. Nonces are compared, not counts, so a
+  allowed), and nothing is confirmed: the workload stays in the rate-limited queue and
+  reads the chain again until the node shows nothing untracked in flight. A
+  rollback that arrives during such a pass cannot leave a confirmation behind
+  (`TestRollbackDuringBlockedPassDoesNotConfirm`). Nonces are compared, not counts, so a
   tracked transaction that is no longer pending cannot hide an untracked one.
   Covered by `TestRestartWithPendingSupersededTx` (against a node),
   `TestNoncesReportsPending`, `TestUntrackedNonce`,

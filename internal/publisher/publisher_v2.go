@@ -61,8 +61,8 @@ import (
 //     above).
 //   - A transaction from our account that we do not track blocks new attempts.
 //     While the node reports one in flight (a nonce in [latest, pending) that
-//     no sent handle holds), no new attempt is prepared and no confirmation
-//     ends the work: it is dropped and the workload keeps reading the chain.
+//     no sent handle holds), no new attempt is prepared and nothing is
+//     confirmed: the workload keeps reading the chain until the gap closes.
 //     A failed nonce read counts as blocked. A workload already idle is not
 //     woken by one; a restart re-enqueues every workload.
 //   - Superseded work is abandoned before it is sent, not after. A sent
@@ -173,8 +173,9 @@ type ChainV2 interface {
 	Send(ctx context.Context, p PreparedTx) (SendOutcome, error)
 	Wait(ctx context.Context, p PreparedTx) (WaitOutcome, error)
 	// InFlight reports our account's nonce at the latest block and its
-	// pending nonce. Our transactions the node knows are in flight hold
-	// exactly the nonces in [latest, pending).
+	// pending nonce. Our executable transactions in this node's mempool hold
+	// the nonces in [latest, pending). One queued behind a nonce gap is not
+	// counted, and neither is one held only by another node.
 	InFlight(ctx context.Context) (latest, pending uint64, err error)
 }
 
@@ -441,7 +442,7 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 						rev.desired.Label, rev.prepared.Hash())
 				}
 			}
-			return p.finish(id, rev.seq, p.confirm(id, rev), blocked)
+			return p.confirmUnlessBlocked(id, rev, blocked)
 		}
 		// Every field matches and the signature does not verify. Something
 		// wrote our fingerprint over a signature we did not make. Publishing a
@@ -508,7 +509,7 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 			"hashVersion", rev.desired.Version.String(),
 			"tx", prepared.Hash())
 		if !p.resolve(id, prepared, outcome) {
-			return p.finish(id, rev.seq, p.confirm(id, rev), blocked)
+			return p.confirmUnlessBlocked(id, rev, blocked)
 		}
 		// Another of our transactions landed while this one was unresolved, so
 		// this receipt does not say which of them the chain holds. Only a read
@@ -542,7 +543,7 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 		p.recordIsOurs(rev.desired, latest.Signature) {
 		p.log.Info("attestation recovered by reconciliation; receipt was lost",
 			"deployment", rev.desired.Label, "tx", prepared.Hash())
-		return p.finish(id, rev.seq, p.confirm(id, rev), blocked)
+		return p.confirmUnlessBlocked(id, rev, blocked)
 	}
 	if outcome == WaitMinedSuccess {
 		return false, fmt.Errorf("publish for %s mined (tx %s) but the chain holds another record; re-reading",
@@ -551,18 +552,25 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	return false, fmt.Errorf("publish outcome unknown for %s (tx %s)", rev.desired.Label, prepared.Hash())
 }
 
+// confirmUnlessBlocked confirms rev and ends the pass, unless a transaction we
+// do not track was in flight when the pass began. Then nothing is confirmed:
+// confirm would record the key even if a newer Enqueue had arrived meanwhile,
+// and that record would let snapshot skip the next read after the untracked
+// transaction mines. The error keeps the workload in the rate-limited queue,
+// so it keeps reading the chain until the gap closes.
+func (p *PublisherV2) confirmUnlessBlocked(id [32]byte, rev workloadState, blocked bool) (bool, error) {
+	if blocked {
+		return false, fmt.Errorf("record matches, but a transaction we do not track is in flight; not confirming, re-reading")
+	}
+	return p.finish(id, p.confirm(id, rev))
+}
+
 // finish ends a pass that confirmed. Work stops only when nothing sent is
-// unresolved and nothing untracked was in flight; until then the error sends
-// the workload back through the rate-limited queue, so it is re-checked
-// without another Enqueue. When blocked, the confirmation is dropped too, so
-// the next pass reads the chain instead of stopping at snapshot.
-func (p *PublisherV2) finish(id [32]byte, seq uint64, again, blocked bool) (bool, error) {
+// unresolved; until then the error sends the workload back through the
+// rate-limited queue, so it is re-checked without another Enqueue.
+func (p *PublisherV2) finish(id [32]byte, again bool) (bool, error) {
 	if again {
 		return true, nil
-	}
-	if blocked {
-		p.forgetConfirmed(id, seq)
-		return false, fmt.Errorf("confirmed, but a transaction we do not track is in flight; re-reading")
 	}
 	p.mu.Lock()
 	n := 0
