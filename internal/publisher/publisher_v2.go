@@ -395,7 +395,8 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 				if p.recheck(ctx, id, rev.prepared) == WaitNonceTaken {
 					// A transaction we do not track mined at this one's nonce,
 					// possibly after the read above, so that read is no longer
-					// evidence. Read again on the next pass.
+					// evidence. resolve cleared confirmed, so the retry reaches
+					// Latest even if an earlier pass had confirmed this key.
 					return false, fmt.Errorf("publish for %s cannot mine, its nonce was taken (tx %s); re-reading",
 						rev.desired.Label, rev.prepared.Hash())
 				}
@@ -636,7 +637,11 @@ func (p *PublisherV2) recheck(ctx context.Context, id [32]byte, tx PreparedTx) W
 // resolve records what a sent transaction's own Wait reported. Only mined,
 // reverted and nonce taken end tracking. A mined transaction changed the chain,
 // so what was confirmed is no longer evidence, and every transaction still
-// unresolved is marked overlapped. Reverted and nonce taken changed nothing.
+// unresolved is marked overlapped. Nonce taken also invalidates what was
+// confirmed: the transaction that took the nonce was signed by our account,
+// is not one we track, and may have written after the read that confirmed.
+// Clearing confirmed only forces the chain to be read again; it never
+// prepares anything by itself. A revert changed nothing.
 // It reports whether tx itself was overlapped.
 func (p *PublisherV2) resolve(id [32]byte, tx PreparedTx, outcome WaitOutcome) bool {
 	if outcome != WaitMinedSuccess && outcome != WaitReverted && outcome != WaitNonceTaken {
@@ -655,6 +660,9 @@ func (p *PublisherV2) resolve(id [32]byte, tx PreparedTx, outcome WaitOutcome) b
 	}
 	if st.prepared != nil && st.prepared.Hash() == tx.Hash() {
 		st.prepared = nil
+	}
+	if outcome == WaitNonceTaken {
+		st.confirmed = nil
 	}
 	if outcome == WaitMinedSuccess {
 		st.confirmed = nil
