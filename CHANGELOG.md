@@ -86,6 +86,10 @@ contract are not readable by this version.
   and `TestNonceTakenAfterCachedConfirmationRereads`.
 
 ### Known limitations
+- A revert does not drop a confirmation cached from an earlier read. With a
+  second writer using the same key, the publisher can stop with another
+  revision on chain until the Deployment changes. Found in review, not yet
+  reproduced or fixed.
 - `pod-verify` checks the Deployment's declared configuration. It does not
   confirm that the running Pods have converged to it: it does not read rollout
   status or `paused`.
