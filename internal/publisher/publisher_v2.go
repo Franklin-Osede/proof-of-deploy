@@ -44,6 +44,9 @@ import (
 //   - Unknown keeps the attempt. Preparing a replacement would take a fresh
 //     nonce and publish twice.
 //   - Reverted discards the attempt; it definitively did not take effect.
+//     So does nonce taken: another transaction mined at its nonce and it has
+//     no receipt, so it can never take effect. Only the chain read decides
+//     that; a send error never does.
 //   - Mined-success confirms, unless another of our transactions landed while
 //     it was unresolved; then only a chain read does. A matching on-chain
 //     record also confirms, which is how a lost receipt is recovered.
@@ -142,6 +145,9 @@ const (
 	WaitUnknown WaitOutcome = iota
 	WaitMinedSuccess
 	WaitReverted
+	// WaitNonceTaken: another transaction mined at this one's nonce, so it
+	// can never mine. Nothing of ours landed through it.
+	WaitNonceTaken
 )
 
 // ChainV2 is the narrow slice of the chain client this needs.
@@ -167,9 +173,9 @@ type workloadState struct {
 	confirmed *RevisionKey
 	// sent holds every transaction handed to Send whose own outcome has not
 	// been observed, for this revision or a superseded one. An entry leaves
-	// only when its Wait reports mined or reverted. While any remain, a
-	// confirmation is only what the last read showed, so the chain keeps
-	// being read. prepared, when sent, is one of these entries.
+	// only when its Wait reports mined, reverted or nonce taken. While any
+	// remain, a confirmation is only what the last read showed, so the chain
+	// keeps being read. prepared, when sent, is one of these entries.
 	sent []sentTx
 }
 
@@ -386,7 +392,14 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	if onchain.Exists && onchain.Key == rev.key {
 		if p.recordIsOurs(rev.desired, onchain.Signature) {
 			if rev.prepared != nil && rev.sentIndex(rev.prepared) >= 0 {
-				p.recheck(ctx, id, rev.prepared)
+				if p.recheck(ctx, id, rev.prepared) == WaitNonceTaken {
+					// A transaction we do not track mined at this one's nonce,
+					// possibly after the read above, so that read is no longer
+					// evidence. resolve cleared confirmed, so the retry reaches
+					// Latest even if an earlier pass had confirmed this key.
+					return false, fmt.Errorf("publish for %s cannot mine, its nonce was taken (tx %s); re-reading",
+						rev.desired.Label, rev.prepared.Hash())
+				}
 			}
 			return p.finish(id, p.confirm(id, rev))
 		}
@@ -459,6 +472,15 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 		// deterministic revert would otherwise spin.
 		p.resolve(id, prepared, outcome)
 		return false, fmt.Errorf("publish reverted for %s (tx %s)", rev.desired.Label, prepared.Hash())
+
+	case WaitNonceTaken:
+		// Definitive: another transaction mined at this one's nonce, so it can
+		// never mine. The attempt is spent; the next pass reads the chain and
+		// prepares a fresh one. Backoff is kept, as for a revert.
+		p.log.Info("publish transaction can never mine, its nonce was taken; a fresh attempt follows",
+			"deployment", rev.desired.Label, "tx", prepared.Hash())
+		p.resolve(id, prepared, outcome)
+		return false, fmt.Errorf("publish for %s cannot mine, its nonce was taken (tx %s)", rev.desired.Label, prepared.Hash())
 	}
 
 	// Unknown: keep the attempt, it may still mine, and only the chain can
@@ -600,22 +622,29 @@ func (p *PublisherV2) unmarkSent(id [32]byte, tx PreparedTx) {
 	}
 }
 
-// recheck asks for a sent transaction's outcome again and records it.
-func (p *PublisherV2) recheck(ctx context.Context, id [32]byte, tx PreparedTx) {
+// recheck asks for a sent transaction's outcome again, records it and returns
+// it. A failed check is reported as unknown.
+func (p *PublisherV2) recheck(ctx context.Context, id [32]byte, tx PreparedTx) WaitOutcome {
 	outcome, err := p.chain.Wait(ctx, tx)
 	if err != nil {
 		p.log.V(1).Info("re-checking a sent transaction failed; it stays tracked", "tx", tx.Hash(), "error", err.Error())
-		return
+		return WaitUnknown
 	}
 	p.resolve(id, tx, outcome)
+	return outcome
 }
 
-// resolve records what a sent transaction's own Wait reported. Only mined and
-// reverted end tracking. A mined transaction changed the chain, so what was
-// confirmed is no longer evidence, and every transaction still unresolved is
-// marked overlapped. It reports whether tx itself was overlapped.
+// resolve records what a sent transaction's own Wait reported. Only mined,
+// reverted and nonce taken end tracking. A mined transaction changed the chain,
+// so what was confirmed is no longer evidence, and every transaction still
+// unresolved is marked overlapped. Nonce taken also invalidates what was
+// confirmed: the transaction that took the nonce was signed by our account,
+// is not one we track, and may have written after the read that confirmed.
+// Clearing confirmed only forces the chain to be read again; it never
+// prepares anything by itself. A revert changed nothing.
+// It reports whether tx itself was overlapped.
 func (p *PublisherV2) resolve(id [32]byte, tx PreparedTx, outcome WaitOutcome) bool {
-	if outcome != WaitMinedSuccess && outcome != WaitReverted {
+	if outcome != WaitMinedSuccess && outcome != WaitReverted && outcome != WaitNonceTaken {
 		return false
 	}
 	p.mu.Lock()
@@ -631,6 +660,9 @@ func (p *PublisherV2) resolve(id [32]byte, tx PreparedTx, outcome WaitOutcome) b
 	}
 	if st.prepared != nil && st.prepared.Hash() == tx.Hash() {
 		st.prepared = nil
+	}
+	if outcome == WaitNonceTaken {
+		st.confirmed = nil
 	}
 	if outcome == WaitMinedSuccess {
 		st.confirmed = nil

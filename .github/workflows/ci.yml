@@ -97,7 +97,10 @@ jobs:
           cd ..
           TEST_ETH_RPC_URL=http://127.0.0.1:8545 \
           TEST_ETH_PRIVATE_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 \
-            go test ./internal/chain -run 'TestV2RoundTrip|TestPublishAndWait|TestPrepare|TestPreparing|TestResending|TestValidate' -v
+            go test ./internal/chain -run 'TestV2RoundTrip|TestPublishAndWait|TestPrepare|TestPreparing|TestResending|TestValidate|TestWaitReportsNonceTaken|TestWaitOwnMinedTxIsNotNonceTaken' -v
+          TEST_ETH_RPC_URL=http://127.0.0.1:8545 \
+          TEST_ETH_PRIVATE_KEY=0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80 \
+            go test ./internal/publisher -run 'TestPublishRecoversAfterItsNonceIsTaken' -v
 
   demo:
     name: End-to-end demo
