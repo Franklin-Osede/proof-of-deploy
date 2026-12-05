@@ -65,24 +65,41 @@ contract are not readable by this version.
   logged and its receipt is read as usual, so it settles and recovery
   continues without another reconcile. Covered by
   `TestResendFaultStillReadsTheReceipt`.
+- A prepared transaction whose nonce was taken by another transaction from the
+  same account was resent on every pass and never replaced, so its revision
+  never reached the chain (G1). Waiting on a transaction now first reads the
+  account's nonce at the latest block and, only if that is past the
+  transaction's nonce, its receipt: with no receipt the outcome is the new
+  `OutcomeNonceTaken`; with one, mined or reverted as before. The read runs
+  before waiting and again after a wait that timed out. The publisher drops
+  such a transaction, prepares one fresh attempt if its revision is still
+  desired, and drops a superseded one without preparing anything. A send error
+  is still treated as unknown. Assumes no chain reorganisation and one
+  consistent RPC endpoint. Covered by `TestPublishRecoversAfterItsNonceIsTaken`,
+  `TestWaitReportsNonceTaken`, `TestWaitOwnMinedTxIsNotNonceTaken`,
+  `TestNonceTakenStartsAFreshAttempt` and `TestNonceTakenDropsRetainedHandle`.
 
 ### Known limitations
 - `pod-verify` checks the Deployment's declared configuration. It does not
   confirm that the running Pods have converged to it: it does not read rollout
   status or `paused`.
-- A prepared transaction whose nonce is taken by another transaction is resent
-  while its revision is desired; once superseded it is no longer resent, but its
-  receipt keeps being checked until the operator restarts. Not yet reproduced in
-  a test; tracked as the next piece of work. More generally, a sent transaction
-  whose outcome stays unknown, including a superseded one, is re-checked at
-  capped backoff until restart and never replaced: its revision is not prepared
-  again while it is unresolved.
+- Stuck transactions are handled only when their nonce was taken by another
+  transaction, and only under two assumptions: no chain reorganisation, and one
+  consistent RPC endpoint (a lagging backend that reports "no receipt" for a
+  mined transaction leads to a duplicate publication). A transaction evicted
+  from the mempool whose nonce is still free stays unknown on purpose: like any
+  sent transaction whose outcome stays unknown, including a superseded one, it
+  is re-checked at capped backoff until restart and never replaced, and its
+  revision is not prepared again while it is unresolved. No fee bumping, no
+  handling of insufficient funds.
 - The list of unresolved transactions has no cap: a cap would drop a
   transaction whose outcome is unknown. It holds every sent transaction still
   waiting for a receipt: a slow one until it settles, and one that never settles
-  (dropped from the mempool, nonce taken) until restart. Retained transactions
-  are waited on again on every retry, and with the real chain adapter a pending
-  one can hold the single publisher worker for up to the publish timeout.
+  (evicted from the mempool with its nonce still free) until restart. A
+  transaction whose nonce was taken no longer stays in it. Retained
+  transactions are waited on again on every retry, and with the real chain
+  adapter a pending one can hold the single publisher worker for up to the
+  publish timeout.
 - The publisher assumes a chain read reflects a write whose receipt was already
   returned. That holds on a single node without a chain reorganisation; a
   load-balanced RPC endpoint can serve a stale read, and a rollback decided on it

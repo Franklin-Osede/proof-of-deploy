@@ -407,21 +407,30 @@ Verify against the code before relying on this list.
   [What PASS does not mean](#what-pass-does-not-mean)).
 - **No freshness or ordering.** Whoever holds the publisher account can re-post
   an older, validly signed record.
-- **Stuck transactions.** A prepared transaction whose nonce is taken by another
-  is resent while its revision is desired; once superseded it is no longer
-  resent, but its receipt keeps being checked until restart. This follows from
-  the code but has not been reproduced in a test yet; that is the next piece of
-  work. A sent transaction whose outcome stays unknown, including a superseded
-  one, is re-checked at capped backoff until restart and never replaced: its
-  revision is not prepared again while it is unresolved. There is no fee
-  bumping and no confirmation depth.
+- **Stuck transactions.** Fixed for one case only: a prepared transaction whose
+  nonce was taken by another transaction from the same account (reproduced
+  against a node by `TestPublishRecoversAfterItsNonceIsTaken`). When the
+  account's nonce at the latest block is past the transaction's nonce and the
+  transaction has no receipt, it can never mine: the publisher drops it and
+  prepares one fresh attempt for the revision if it is still desired, or just
+  drops it if it was superseded. A send error is never taken as evidence of
+  this; only that chain read is. This assumes no chain reorganisation and one
+  consistent RPC endpoint: a lagging backend that reports "no receipt" for a
+  transaction that did mine leads to a duplicate publication. Still unknown on
+  purpose: a transaction evicted from the mempool whose nonce is still free.
+  It is re-checked at capped backoff until restart and never replaced, and
+  neither is any other sent transaction whose outcome stays unknown, including a
+  superseded one: its revision is not prepared again while it is unresolved.
+  There is no fee bumping, no handling of insufficient funds, and no
+  confirmation depth.
 - **The list of unresolved transactions has no cap.** A cap would drop a
   transaction whose outcome is unknown. It holds every sent transaction still
   waiting for a receipt: a slow one until it settles, and one that never settles
-  (dropped from the mempool, nonce taken) until restart, which is the
-  stuck-transaction gap above. Retained transactions are waited on again on
-  every retry, and with the real chain adapter a pending one can hold the single
-  publisher worker for up to the publish timeout.
+  (evicted from the mempool with its nonce still free) until restart. A
+  transaction whose nonce was taken no longer stays in it. Retained
+  transactions are waited on again on every retry, and with the real chain
+  adapter a pending one can hold the single publisher worker for up to the
+  publish timeout.
 - **Chain reads are assumed to be up to date.** After a receipt is returned,
   the publisher assumes the next read of the record reflects it. That holds on a
   single node without a chain reorganisation. A load-balanced RPC endpoint can
