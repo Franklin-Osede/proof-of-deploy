@@ -75,14 +75,15 @@ contract are not readable by this version.
   publish timeout, and the read after a timed-out wait has its own short bound.
   The publisher drops such a transaction and reads the chain again, preparing a
   fresh attempt only if the revision is still desired and needs publishing; a
-  superseded one is dropped without preparing anything. If it is found while a
-  matching record is being confirmed, that record is read again first, since
-  the transaction that took the nonce may have written after it. A send error
+  superseded one is dropped without preparing anything. Nonce taken also drops any confirmation already recorded for the workload,
+  since the transaction that took the nonce was signed by the same account and
+  may have written after the read that confirmed; the chain is read again
+  before the workload is considered done. A send error
   is still treated as unknown. Assumes no chain reorganisation and one
   consistent RPC endpoint. Covered by `TestPublishRecoversAfterItsNonceIsTaken`,
   `TestWaitReportsNonceTaken`, `TestWaitOwnMinedTxIsNotNonceTaken`,
-  `TestNonceTakenStartsAFreshAttempt`, `TestNonceTakenDropsRetainedHandle` and
-  `TestNonceTakenOnMatchingRecordRereads`.
+  `TestNonceTakenStartsAFreshAttempt`, `TestNonceTakenDropsRetainedHandle`, `TestNonceTakenOnMatchingRecordRereads`
+  and `TestNonceTakenAfterCachedConfirmationRereads`.
 
 ### Known limitations
 - `pod-verify` checks the Deployment's declared configuration. It does not

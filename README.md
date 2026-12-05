@@ -411,7 +411,9 @@ Verify against the code before relying on this list.
   nonce was taken by another transaction from the same account (reproduced
   against a node by `TestPublishRecoversAfterItsNonceIsTaken`). When the
   account's nonce at the latest block is past the transaction's nonce and the
-  transaction has no receipt, it can never mine: the publisher drops it and reads the chain again; it
+  transaction has no receipt, it can never mine: the publisher drops it, forgets any confirmation it held
+  for the workload (whatever took the nonce was signed by the same account), and
+  reads the chain again; it
   prepares a fresh attempt only if the revision is still desired and the record
   still needs publishing, and that attempt can lose its nonce in the same way. A
   superseded transaction is just dropped. The nonce checked is the one of the
