@@ -306,6 +306,36 @@ func (p *PreparedPublish) Hash() string {
 	return p.TxHash.Hex()
 }
 
+// Nonce returns the signed transaction's nonce, or 0 when there is none.
+func (p *PreparedPublish) Nonce() uint64 {
+	if p == nil || p.tx == nil {
+		return 0
+	}
+	return p.tx.Nonce()
+}
+
+// Nonces reads this client's account nonce at the latest block, then its
+// pending nonce. The account's transactions the node knows to be in flight hold
+// exactly the nonces in [latest, pending). Pending is this node's mempool view
+// only.
+func (c *ClientV2) Nonces(ctx context.Context) (latest, pending uint64, err error) {
+	if c.auth == nil {
+		return 0, 0, fmt.Errorf("chain: client is read-only; no signing key configured")
+	}
+	if c.ec == nil {
+		return 0, 0, fmt.Errorf("chain: client has no connection")
+	}
+	latest, err = c.ec.NonceAt(ctx, c.auth.From, nil)
+	if err != nil {
+		return 0, 0, fmt.Errorf("chain: latest nonce: %w", err)
+	}
+	pending, err = c.ec.PendingNonceAt(ctx, c.auth.From)
+	if err != nil {
+		return 0, 0, fmt.Errorf("chain: pending nonce: %w", err)
+	}
+	return latest, pending, nil
+}
+
 // Wait blocks until the prepared transaction is mined, the timeout elapses, or
 // the context is cancelled.
 //
