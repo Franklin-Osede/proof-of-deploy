@@ -217,7 +217,7 @@ and redistributing its address to every consumer.
 | Two replicas, `--leader-elect` | Only the leader publishes. `config/manager/manager.yaml` runs one replica with `--leader-elect` set. |
 | Two replicas, no leader election | Both observe, sign, and publish: duplicate gas and nonce contention. The binary defaults to `--leader-elect=false`; safety depends on the entry point. |
 | KMS throttled or IAM denied | Retried with 1s–5m backoff, indefinitely. **Liveness and readiness stay green.** A permanently broken attestor looks healthy. |
-| RPC down / tx not mined | A publication counts only once its receipt is mined. A send whose outcome is unknown keeps the same signed transaction and resends those exact bytes; a reverted one is rebuilt. Known gap: if another transaction takes the prepared transaction's nonce, that attempt is resent while its revision is desired; once superseded it is no longer resent, but its receipt keeps being checked until restart. There is no fee bumping and no confirmation depth. |
+| RPC down / tx not mined | A publication counts only once its receipt is mined. A send whose outcome is unknown keeps the same signed transaction and resends those exact bytes; a reverted one is rebuilt. If another transaction takes the prepared transaction's nonce, the chain shows it can never mine: it is dropped and the chain is read again before any fresh attempt (see Known gaps for the assumptions). There is no fee bumping and no confirmation depth. |
 | Deployment deleted | No tombstone is written. The on-chain `latest` record persists forever. |
 | Deployment recreated, same namespace/name | The new object has a new UID, so the old record no longer matches: `pod-verify` reports an incarnation-mismatch `FAIL` until the new incarnation is attested. |
 | Config changed but hash-stable | Changing a literal env value (including one expanded into `command`/`args` via `$(VAR)`), the contents of a referenced ConfigMap or Secret, or what an image tag points at leaves the hash unchanged. `PASS` persists. See [What is hashed](#what-is-hashed-protocol-v2). |
@@ -411,9 +411,11 @@ Verify against the code before relying on this list.
   nonce was taken by another transaction from the same account (reproduced
   against a node by `TestPublishRecoversAfterItsNonceIsTaken`). When the
   account's nonce at the latest block is past the transaction's nonce and the
-  transaction has no receipt, it can never mine: the publisher drops it and
-  prepares one fresh attempt for the revision if it is still desired, or just
-  drops it if it was superseded. A send error is never taken as evidence of
+  transaction has no receipt, it can never mine: the publisher drops it and reads the chain again; it
+  prepares a fresh attempt only if the revision is still desired and the record
+  still needs publishing, and that attempt can lose its nonce in the same way. A
+  superseded transaction is just dropped. The nonce checked is the one of the
+  account that signed the transaction. A send error is never taken as evidence of
   this; only that chain read is. This assumes no chain reorganisation and one
   consistent RPC endpoint: a lagging backend that reports "no receipt" for a
   transaction that did mine leads to a duplicate publication. Still unknown on
@@ -421,16 +423,18 @@ Verify against the code before relying on this list.
   It is re-checked at capped backoff until restart and never replaced, and
   neither is any other sent transaction whose outcome stays unknown, including a
   superseded one: its revision is not prepared again while it is unresolved.
-  There is no fee bumping, no handling of insufficient funds, and no
-  confirmation depth.
+  The order of the two reads (nonce first, then receipt) is what keeps one of
+  our own transactions from looking dead; it is stated in the code, but no test
+  can show it failing without a block landing between the two reads. There is no
+  fee bumping, no handling of insufficient funds, and no confirmation depth.
 - **The list of unresolved transactions has no cap.** A cap would drop a
   transaction whose outcome is unknown. It holds every sent transaction still
   waiting for a receipt: a slow one until it settles, and one that never settles
   (evicted from the mempool with its nonce still free) until restart. A
   transaction whose nonce was taken no longer stays in it. Retained
   transactions are waited on again on every retry, and with the real chain
-  adapter a pending one can hold the single publisher worker for up to the
-  publish timeout.
+  adapter a pending one can hold the single publisher worker for up to the publish
+  timeout, plus a short nonce check after it.
 - **Chain reads are assumed to be up to date.** After a receipt is returned,
   the publisher assumes the next read of the record reflects it. That holds on a
   single node without a chain reorganisation. A load-balanced RPC endpoint can

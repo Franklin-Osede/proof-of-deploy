@@ -71,13 +71,18 @@ contract are not readable by this version.
   account's nonce at the latest block and, only if that is past the
   transaction's nonce, its receipt: with no receipt the outcome is the new
   `OutcomeNonceTaken`; with one, mined or reverted as before. The read runs
-  before waiting and again after a wait that timed out. The publisher drops
-  such a transaction, prepares one fresh attempt if its revision is still
-  desired, and drops a superseded one without preparing anything. A send error
+  before waiting and again after a wait that timed out. The nonce read is the signing account's. The read and the wait share the
+  publish timeout, and the read after a timed-out wait has its own short bound.
+  The publisher drops such a transaction and reads the chain again, preparing a
+  fresh attempt only if the revision is still desired and needs publishing; a
+  superseded one is dropped without preparing anything. If it is found while a
+  matching record is being confirmed, that record is read again first, since
+  the transaction that took the nonce may have written after it. A send error
   is still treated as unknown. Assumes no chain reorganisation and one
   consistent RPC endpoint. Covered by `TestPublishRecoversAfterItsNonceIsTaken`,
   `TestWaitReportsNonceTaken`, `TestWaitOwnMinedTxIsNotNonceTaken`,
-  `TestNonceTakenStartsAFreshAttempt` and `TestNonceTakenDropsRetainedHandle`.
+  `TestNonceTakenStartsAFreshAttempt`, `TestNonceTakenDropsRetainedHandle` and
+  `TestNonceTakenOnMatchingRecordRereads`.
 
 ### Known limitations
 - `pod-verify` checks the Deployment's declared configuration. It does not
@@ -98,8 +103,8 @@ contract are not readable by this version.
   (evicted from the mempool with its nonce still free) until restart. A
   transaction whose nonce was taken no longer stays in it. Retained
   transactions are waited on again on every retry, and with the real chain
-  adapter a pending one can hold the single publisher worker for up to the
-  publish timeout.
+  adapter a pending one can hold the single publisher worker for up to the publish
+  timeout, plus a short nonce check after it.
 - The publisher assumes a chain read reflects a write whose receipt was already
   returned. That holds on a single node without a chain reorganisation; a
   load-balanced RPC endpoint can serve a stale read, and a rollback decided on it
