@@ -98,6 +98,8 @@ func (a chainV2Adapter) Wait(ctx context.Context, p PreparedTx) (WaitOutcome, er
 		return WaitMinedSuccess, nil
 	case chain.OutcomeReverted:
 		return WaitReverted, nil
+	case chain.OutcomeNonceTaken:
+		return WaitNonceTaken, nil
 	default:
 		return WaitUnknown, nil
 	}

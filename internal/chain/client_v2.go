@@ -18,11 +18,13 @@ package chain
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math/big"
 	"strings"
 	"time"
 
+	"github.com/ethereum/go-ethereum"
 	"github.com/ethereum/go-ethereum/accounts/abi"
 	"github.com/ethereum/go-ethereum/accounts/abi/bind"
 	"github.com/ethereum/go-ethereum/common"
@@ -170,8 +172,8 @@ type PreparedPublish struct {
 
 // PublishOutcome is what actually became of a submitted transaction.
 //
-// There are three, not two, because "we do not know" is a real answer and
-// collapsing it into failure is what causes duplicate publications.
+// "We do not know" is a real answer, and collapsing it into failure is what
+// causes duplicate publications.
 type PublishOutcome int
 
 const (
@@ -186,6 +188,10 @@ const (
 	// transaction definitively did not take effect, so the attempt can be
 	// discarded and a fresh one prepared.
 	OutcomeReverted
+	// OutcomeNonceTaken means another transaction from the same account mined
+	// at this one's nonce and this one has no receipt. It can never mine, so
+	// the attempt can be discarded and a fresh one prepared.
+	OutcomeNonceTaken
 )
 
 func (o PublishOutcome) String() string {
@@ -194,6 +200,8 @@ func (o PublishOutcome) String() string {
 		return "mined-success"
 	case OutcomeReverted:
 		return "reverted"
+	case OutcomeNonceTaken:
+		return "nonce-taken"
 	default:
 		return "unknown"
 	}
@@ -297,6 +305,11 @@ func (p *PreparedPublish) Hash() string {
 // Wait blocks until the prepared transaction is mined, the timeout elapses, or
 // the context is cancelled.
 //
+// Before waiting, and again if the wait ends without a receipt, it asks the
+// chain whether the transaction's nonce has been used by another transaction;
+// if so it reports OutcomeNonceTaken at once instead of waiting for a receipt
+// that can never come.
+//
 // Cancellation yields OutcomeUnknown, so a shutdown is never recorded as a
 // failed publication.
 func (c *ClientV2) Wait(ctx context.Context, p *PreparedPublish) PublishResult {
@@ -306,13 +319,59 @@ func (c *ClientV2) Wait(ctx context.Context, p *PreparedPublish) PublishResult {
 	}
 	res.TxHash = p.TxHash.Hex()
 
+	if settled, ok := c.settleByNonce(ctx, p, res); ok {
+		return settled
+	}
+
 	waitCtx, cancel := context.WithTimeout(ctx, publishTimeout)
 	defer cancel()
 	rcpt, err := bind.WaitMined(waitCtx, c.ec, p.tx)
 	if err != nil {
+		// The nonce may have been taken during the wait. The caller's context
+		// is used, not the expired wait context.
+		if settled, ok := c.settleByNonce(ctx, p, res); ok {
+			return settled
+		}
 		return res
 	}
+	return fromReceipt(res, rcpt)
+}
 
+// settleByNonce decides a transaction from the chain alone, when it can. It
+// reports false, leaving the outcome unknown, while the transaction's nonce is
+// still unused or when any read fails.
+//
+// A transaction is dead when BOTH hold, read in THIS order:
+//  1. the account's nonce at the latest block is past the transaction's nonce;
+//  2. the transaction has no receipt.
+//
+// ORDER RULE: the nonce is read BEFORE the receipt. Once step 1 has seen the
+// nonce used, whatever used it is already in a block, so if it was this
+// transaction, step 2 finds its receipt. Reading the receipt first would let
+// this transaction mine between the two reads and look taken, and the caller
+// would then publish twice.
+func (c *ClientV2) settleByNonce(ctx context.Context, p *PreparedPublish, res PublishResult) (PublishResult, bool) {
+	if c.auth == nil || c.ec == nil {
+		return res, false
+	}
+	nonce, err := c.ec.NonceAt(ctx, c.auth.From, nil)
+	if err != nil || nonce <= p.tx.Nonce() {
+		return res, false
+	}
+	rcpt, err := c.ec.TransactionReceipt(ctx, p.TxHash)
+	switch {
+	case err == nil:
+		return fromReceipt(res, rcpt), true
+	case errors.Is(err, ethereum.NotFound):
+		res.Outcome = OutcomeNonceTaken
+		return res, true
+	default:
+		return res, false
+	}
+}
+
+// fromReceipt fills in the outcome a mined receipt reports.
+func fromReceipt(res PublishResult, rcpt *ethtypes.Receipt) PublishResult {
 	res.BlockNumber = rcpt.BlockNumber.Uint64()
 	res.GasUsed = rcpt.GasUsed
 	if rcpt.Status == ethtypes.ReceiptStatusSuccessful {
