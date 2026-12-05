@@ -220,6 +220,10 @@ type PublishResult struct {
 // to hold a worker before going and asking the contract instead.
 const publishTimeout = 90 * time.Second
 
+// nonceProbeTimeout bounds the nonce-taken check that runs after a wait has
+// timed out, when publishTimeout is already spent.
+const nonceProbeTimeout = 10 * time.Second
+
 // Prepare builds and signs a publish transaction without sending it.
 //
 // Every failure here is unambiguous -- bad parameters, no key, a failed nonce
@@ -319,17 +323,20 @@ func (c *ClientV2) Wait(ctx context.Context, p *PreparedPublish) PublishResult {
 	}
 	res.TxHash = p.TxHash.Hex()
 
-	if settled, ok := c.settleByNonce(ctx, p, res); ok {
-		return settled
-	}
-
+	// publishTimeout bounds the first probe and the wait together.
 	waitCtx, cancel := context.WithTimeout(ctx, publishTimeout)
 	defer cancel()
+	if settled, ok := c.settleByNonce(waitCtx, p, res); ok {
+		return settled
+	}
 	rcpt, err := bind.WaitMined(waitCtx, c.ec, p.tx)
 	if err != nil {
-		// The nonce may have been taken during the wait. The caller's context
-		// is used, not the expired wait context.
-		if settled, ok := c.settleByNonce(ctx, p, res); ok {
+		// The nonce may have been taken during the wait. The wait context has
+		// expired, so the second probe gets its own short bound, still under
+		// the caller's context so a shutdown cancels it.
+		probeCtx, cancelProbe := context.WithTimeout(ctx, nonceProbeTimeout)
+		defer cancelProbe()
+		if settled, ok := c.settleByNonce(probeCtx, p, res); ok {
 			return settled
 		}
 		return res
@@ -351,10 +358,16 @@ func (c *ClientV2) Wait(ctx context.Context, p *PreparedPublish) PublishResult {
 // this transaction mine between the two reads and look taken, and the caller
 // would then publish twice.
 func (c *ClientV2) settleByNonce(ctx context.Context, p *PreparedPublish, res PublishResult) (PublishResult, bool) {
-	if c.auth == nil || c.ec == nil {
+	if c.ec == nil {
 		return res, false
 	}
-	nonce, err := c.ec.NonceAt(ctx, c.auth.From, nil)
+	// The nonce that matters is the one of the account that signed this
+	// transaction, which need not be this client's own account.
+	from, err := ethtypes.Sender(ethtypes.LatestSignerForChainID(p.tx.ChainId()), p.tx)
+	if err != nil {
+		return res, false
+	}
+	nonce, err := c.ec.NonceAt(ctx, from, nil)
 	if err != nil || nonce <= p.tx.Nonce() {
 		return res, false
 	}

@@ -105,10 +105,21 @@ func TestNonceTakenDropsRetainedHandle(t *testing.T) {
 		t.Fatalf("setup: B1 was not sent: prepares %d sends %d", c.prepares, c.sends)
 	}
 
+	// While A1's outcome is still unknown, superseding A must not drop it.
+	drainQueue(ctx, p, 3)
+	p.mu.Lock()
+	keptWhileUnknown := p.state[id].sentIndex(txA1) >= 0
+	p.mu.Unlock()
+	if !keptWhileUnknown {
+		t.Fatalf("A1 %s dropped while its outcome was still unknown", txA1.Hash())
+	}
+
 	sigB := s.sign(t, p, revB)
 	c.sendOut = SendAccepted
+	a1NonceTaken := 0
 	c.waitFor = func(tx PreparedTx) WaitOutcome {
 		if tx.Hash() == txA1.Hash() {
+			a1NonceTaken++
 			return WaitNonceTaken
 		}
 		c.setRecord(keyB, sigB)
@@ -127,6 +138,9 @@ func TestNonceTakenDropsRetainedHandle(t *testing.T) {
 			forARevision = append(forARevision, tx.Hash())
 		}
 	}
+	if a1NonceTaken == 0 {
+		t.Fatalf("A1 %s was never re-checked, so nonce taken was never reported for it", txA1.Hash())
+	}
 	if retained || sent != 0 {
 		t.Fatalf("A1 %s still tracked after its nonce was taken: retained %v, sent %d", txA1.Hash(), retained, sent)
 	}
@@ -135,5 +149,52 @@ func TestNonceTakenDropsRetainedHandle(t *testing.T) {
 	}
 	if confirmed == nil || *confirmed != keyB || p.queue.Len() != 0 {
 		t.Fatalf("B not confirmed: confirmed %v, queued %d", confirmed, p.queue.Len())
+	}
+}
+
+// TestNonceTakenOnMatchingRecordRereads: A is desired and A1 is sent with an
+// unknown outcome. A record for A appears (written by a transaction we do not
+// track), so the next pass reads A and re-checks A1, which reports that its
+// nonce was taken. The transaction that took the nonce wrote B, after the read.
+// Confirming A from that read would stop with the chain holding B; the pass
+// must read again and publish A.
+func TestNonceTakenOnMatchingRecordRereads(t *testing.T) {
+	p, c, s := newTestPublisher(t)
+	p.queue = workqueue.NewRateLimitingQueue(workqueue.NewItemExponentialFailureRateLimiter(0, 0))
+	defer p.queue.ShutDown()
+	revA := desired("api", 0x11, "uid-1")
+	revB := desired("api", 0x22, "uid-1")
+	keyA, keyB := p.revisionKey(revA), p.revisionKey(revB)
+	id := mustID(t, revA)
+	ctx := context.Background()
+	sigA, sigB := s.sign(t, p, revA), s.sign(t, p, revB)
+
+	c.sendOut, c.waitOut = SendUnknown, WaitUnknown
+	_ = p.Enqueue(revA)
+	drainQueue(ctx, p, 1)
+	if c.prepares != 1 || c.sends != 1 {
+		t.Fatalf("setup: A1 was not sent: prepares %d sends %d", c.prepares, c.sends)
+	}
+	txA1 := c.prepared[0]
+
+	c.setRecord(keyA, sigA)
+	c.sendOut = SendAccepted
+	c.waitFor = func(tx PreparedTx) WaitOutcome {
+		if tx.Hash() == txA1.Hash() {
+			c.setRecord(keyB, sigB)
+			return WaitNonceTaken
+		}
+		c.setRecord(keyA, sigA)
+		return WaitMinedSuccess
+	}
+	for i := 0; i < 5; i++ {
+		drainQueue(ctx, p, 10)
+	}
+
+	oc, err := c.Latest(ctx, id)
+	holdsA := err == nil && oc.Exists && oc.Key == keyA && p.recordIsOurs(revA, oc.Signature)
+	if !holdsA || p.queue.Len() != 0 {
+		t.Fatalf("after A1's nonce was taken by a write of B, the chain holds A: %v (B: %v), queued %d",
+			holdsA, err == nil && oc.Exists && oc.Key == keyB, p.queue.Len())
 	}
 }

@@ -392,7 +392,13 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	if onchain.Exists && onchain.Key == rev.key {
 		if p.recordIsOurs(rev.desired, onchain.Signature) {
 			if rev.prepared != nil && rev.sentIndex(rev.prepared) >= 0 {
-				p.recheck(ctx, id, rev.prepared)
+				if p.recheck(ctx, id, rev.prepared) == WaitNonceTaken {
+					// A transaction we do not track mined at this one's nonce,
+					// possibly after the read above, so that read is no longer
+					// evidence. Read again on the next pass.
+					return false, fmt.Errorf("publish for %s cannot mine, its nonce was taken (tx %s); re-reading",
+						rev.desired.Label, rev.prepared.Hash())
+				}
 			}
 			return p.finish(id, p.confirm(id, rev))
 		}
@@ -615,14 +621,16 @@ func (p *PublisherV2) unmarkSent(id [32]byte, tx PreparedTx) {
 	}
 }
 
-// recheck asks for a sent transaction's outcome again and records it.
-func (p *PublisherV2) recheck(ctx context.Context, id [32]byte, tx PreparedTx) {
+// recheck asks for a sent transaction's outcome again, records it and returns
+// it. A failed check is reported as unknown.
+func (p *PublisherV2) recheck(ctx context.Context, id [32]byte, tx PreparedTx) WaitOutcome {
 	outcome, err := p.chain.Wait(ctx, tx)
 	if err != nil {
 		p.log.V(1).Info("re-checking a sent transaction failed; it stays tracked", "tx", tx.Hash(), "error", err.Error())
-		return
+		return WaitUnknown
 	}
 	p.resolve(id, tx, outcome)
+	return outcome
 }
 
 // resolve records what a sent transaction's own Wait reported. Only mined,
