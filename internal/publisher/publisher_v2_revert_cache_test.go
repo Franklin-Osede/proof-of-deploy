@@ -77,3 +77,59 @@ func TestRevertAfterCachedConfirmationRereads(t *testing.T) {
 			holdsA, err == nil && oc.Exists && oc.Key == keyB, p.queue.Len())
 	}
 }
+
+// TestInvalidRecordAfterCachedConfirmationRereads: as R1, but the untracked
+// write keeps A's key with a signature that does not verify (found in the T5
+// review). A read that does not show A with our valid signature must drop the
+// cached confirmation, so the chain ends on A with a valid signature.
+func TestInvalidRecordAfterCachedConfirmationRereads(t *testing.T) {
+	p, c, s := newTestPublisher(t)
+	p.queue = workqueue.NewRateLimitingQueue(workqueue.NewItemExponentialFailureRateLimiter(0, 0))
+	defer p.queue.ShutDown()
+	revA := desired("api", 0x11, "uid-1")
+	revB := desired("api", 0x22, "uid-1")
+	keyA := p.revisionKey(revA)
+	id := mustID(t, revA)
+	ctx := context.Background()
+	sigA, badSig := s.sign(t, p, revA), s.sign(t, p, revB)
+
+	c.sendOut, c.waitOut = SendUnknown, WaitUnknown
+	_ = p.Enqueue(revA)
+	drainQueue(ctx, p, 1)
+	if c.prepares != 1 || c.sends != 1 {
+		t.Fatalf("setup: A1 was not sent: prepares %d sends %d", c.prepares, c.sends)
+	}
+	txA1 := c.prepared[0]
+
+	c.setRecord(keyA, sigA)
+	drainQueue(ctx, p, 1)
+	p.mu.Lock()
+	cachedA := p.state[id].confirmed != nil && *p.state[id].confirmed == keyA
+	p.mu.Unlock()
+	if !cachedA || p.queue.Len() != 1 {
+		t.Fatalf("setup: want A confirmed with A1 still tracked and a retry queued; confirmed A %v, queued %d", cachedA, p.queue.Len())
+	}
+	if p.recordIsOurs(revA, badSig) {
+		t.Fatal("setup: the bad signature verifies for A")
+	}
+
+	// An untracked writer puts A's key with a bad signature on chain; A1 reverts.
+	c.setRecord(keyA, badSig)
+	c.sendOut = SendAccepted
+	c.waitFor = func(tx PreparedTx) WaitOutcome {
+		if tx.Hash() == txA1.Hash() {
+			return WaitReverted
+		}
+		c.setRecord(keyA, sigA)
+		return WaitMinedSuccess
+	}
+	for i := 0; i < 5; i++ {
+		drainQueue(ctx, p, 10)
+	}
+	oc, err := c.Latest(ctx, id)
+	valid := err == nil && oc.Exists && oc.Key == keyA && p.recordIsOurs(revA, oc.Signature)
+	if !valid || p.queue.Len() != 0 {
+		t.Fatalf("after an invalid A record and A1 reverting, the chain holds A with a valid signature: %v, queued %d",
+			valid, p.queue.Len())
+	}
+}

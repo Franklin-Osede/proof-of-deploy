@@ -88,11 +88,13 @@ contract are not readable by this version.
   showed another revision or no record. If the workload's own transaction then
   reverted, nothing was left unresolved and the publisher stopped on the stale
   confirmation, leaving the other revision (written by another transaction
-  signed by the same account) on chain until the Deployment changed. A read
-  that shows anything other than the desired revision now drops the
-  confirmation, so the chain is read again and the revision republished if
+  signed by the same account) on chain until the Deployment changed. Any successful read that does not show the desired revision with a valid
+  signature from our key now drops the confirmation, including a record with
+  the right fields and a bad signature, and including the read after an unknown
+  outcome, so the chain is read again and the revision republished if
   needed. Nothing else is cleared and nothing is prepared or sent by that step
-  alone. Covered by `TestRevertAfterCachedConfirmationRereads`.
+  alone. Covered by `TestRevertAfterCachedConfirmationRereads` and
+  `TestInvalidRecordAfterCachedConfirmationRereads`.
 
 ### Known limitations
 - `pod-verify` checks the Deployment's declared configuration. It does not
