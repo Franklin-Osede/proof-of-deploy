@@ -411,13 +411,13 @@ unresolved is pending.
 |---|---|---|
 | `pod_publisher_is_leader` | gauge | 1 once this instance has started publishing (it was elected leader, or runs without leader election), else 0. |
 | `pod_publisher_pending_workloads` | gauge | Pending workloads, at scrape time. |
-| `pod_publisher_unresolved_transactions` | gauge | Sent transactions whose own outcome has not been seen, across all workloads, including those for superseded revisions. |
+| `pod_publisher_unresolved_transactions` | gauge | Transactions recorded as sent whose own outcome has not been seen, across all workloads, including those for superseded revisions. A transaction is recorded just before its first send and removed again if that send reports nothing was sent. |
 | `pod_publisher_oldest_pending_seconds` | gauge | Longest time any workload has been pending, counted from the later of when it became pending and when this instance became leader. 0 if none. |
 | `pod_publisher_blocked` | gauge | 1 if the most recent in-flight check found a transaction of ours that nothing tracks, or could not read the nonces; else 0. 0 before the first check. |
 | `pod_publisher_last_publish_timestamp_seconds` | gauge | Unix time when a wait on one of our transactions last reported mined success (send path or re-check, any revision). 0 if never. |
 | `pod_publisher_last_confirmation_timestamp_seconds` | gauge | Unix time when the revision still desired was last confirmed, by its receipt or by a matching chain read. 0 if never. |
 | `pod_publisher_prepares_total` | counter | Transactions prepared. Reusing the prepared transaction on a retry is not counted. |
-| `pod_publisher_sends_total{kind,outcome}` | counter | Send calls. `kind` is `first` or `resend`; `outcome` is `accepted`, `unknown` or `error`. |
+| `pod_publisher_sends_total{kind,outcome}` | counter | Send calls. `kind` is `first` when the transaction was not already recorded as sent, else `resend` (a first send that failed with nothing sent is `first` again on the retry); `outcome` is `accepted`, `unknown` or `error`. |
 | `pod_publisher_wait_outcomes_total{outcome}` | counter | Wait calls, including re-checks of earlier transactions: `mined`, `reverted`, `nonce_taken`, `unknown`, or `error` when the call itself failed. |
 | `pod_publisher_operation_errors_total{stage}` | counter | Errors returned by `sign` (KMS), `latest` (either chain read), `inflight`, `prepare`, `send`, `wait`. |
 | `pod_publisher_confirmation_duration_seconds` | histogram | One observation each time a workload goes from pending to settled: how long it was pending (as leader). Buckets 1s to 1h. |
@@ -436,7 +436,10 @@ in-memory state.
 Not ready means some workload has not settled for the threshold. That can be a
 fault (KMS, RPC, a stuck or untracked transaction) or a Deployment that keeps
 changing faster than it can be published (churn); the probe cannot tell which.
-Use the error counters and `blocked` to tell them apart.
+Rising error counters or `blocked` point to a fault, but they carry no workload
+label and `blocked` reflects only the most recent check, so they do not say
+which workload is stuck or rule churn out. The publisher's logs name the
+workload.
 
 **Liveness** stays `healthz.Ping` on purpose: restarting loses the publisher's
 in-memory state and fixes none of what readiness reports.

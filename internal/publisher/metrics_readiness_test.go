@@ -229,6 +229,11 @@ func TestConfirmedWithUnresolvedStaysPending(t *testing.T) {
 	e.expect(t, 1, mPending)
 	e.expect(t, 1, mUnresolved)
 	e.expectHist(t, 0, 0)
+	e.expect(t, 0, mWaits, "outcome", "mined")
+	unknownBefore := e.value(t, mWaits, "outcome", "unknown")
+	if unknownBefore < 2 {
+		t.Fatalf("waits{unknown} = %v, want the send-path wait and the recheck counted (>= 2)", unknownBefore)
+	}
 
 	e.c.waitOut = WaitMinedSuccess
 	e.clock.Advance(time.Minute)
@@ -236,4 +241,6 @@ func TestConfirmedWithUnresolvedStaysPending(t *testing.T) {
 	e.expect(t, 0, mPending)
 	e.expect(t, 0, mUnresolved)
 	e.expectHist(t, 1, (2 * time.Minute).Seconds())
+	// The handle resolved through a recheck, which is counted like any Wait.
+	e.expect(t, 1, mWaits, "outcome", "mined")
 }

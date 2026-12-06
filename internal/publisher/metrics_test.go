@@ -22,6 +22,7 @@ import (
 	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -501,6 +502,8 @@ func TestScrapeDuringProcessing(t *testing.T) {
 	}
 
 	done := make(chan struct{})
+	first := make(chan struct{})
+	var scrapes atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -516,8 +519,14 @@ func TestScrapeDuringProcessing(t *testing.T) {
 				return
 			}
 			_ = check(nil)
+			if scrapes.Add(1) == 1 {
+				close(first)
+			}
 		}
 	}()
+	// Start processing only once the scraper is running, so the two overlap.
+	<-first
+	startScrapes := scrapes.Load()
 
 	names := []string{"api", "web", "worker"}
 	for i := 0; i < 30; i++ {
@@ -532,8 +541,12 @@ func TestScrapeDuringProcessing(t *testing.T) {
 		e.clock.Advance(time.Second)
 		drainQueue(ctx, e.p, 10)
 	}
+	duringProcessing := scrapes.Load() - startScrapes
 	close(done)
 	wg.Wait()
+	if duringProcessing < 1 {
+		t.Fatalf("no scrape ran while passes were running")
+	}
 }
 
 // TestNoteStateTouchesOnlyObservability: noteState writes pendingSince and
