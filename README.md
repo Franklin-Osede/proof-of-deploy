@@ -216,7 +216,7 @@ and redistributing its address to every consumer.
 | Operator restart | Publisher state is in memory and is lost. On restart the informer relists and every converged Deployment is re-enqueued; the publisher reads the chain first and does not republish a record that already matches and verifies. A transaction still pending at restart is no longer tracked, but the node still reports its nonce as in flight from our account, as long as it is executable in that node's mempool. While it does, the publisher sends nothing for the first time, drops any earlier confirmation and reads the chain again on every retry instead of stopping on a matching record; once it mines, the next read decides, and the current revision is republished if needed (`TestRestartWithPendingSupersededTx`, against a node). This relies on the node's mempool view: see Known gaps. |
 | Two replicas, `--leader-elect` | Only the leader publishes. `config/manager/manager.yaml` runs one replica with `--leader-elect` set. |
 | Two replicas, no leader election | Both observe, sign, and publish: duplicate gas and nonce contention. The binary defaults to `--leader-elect=false`; safety depends on the entry point. |
-| KMS throttled or IAM denied | Retried with 1s–5m backoff, indefinitely. **Liveness and readiness stay green.** A permanently broken attestor looks healthy. |
+| KMS throttled or IAM denied | Retried with 1s–5m backoff, indefinitely. Each failure increments `pod_publisher_operation_errors_total{stage="sign"}`. Once the affected workload has been pending longer than `--publisher-stall-threshold` (default 15m), the leader's readiness fails. Liveness stays green and nothing restarts the pod. See [Observability](#observability). |
 | RPC down / tx not mined | A publication counts only once its receipt is mined. A send whose outcome is unknown keeps the same signed transaction and resends those exact bytes; a reverted one is rebuilt. If another transaction takes the prepared transaction's nonce, the chain shows it can never mine: it is dropped and the chain is read again before any fresh attempt (see Known gaps for the assumptions). There is no fee bumping and no confirmation depth. |
 | Deployment deleted | No tombstone is written. The on-chain `latest` record persists forever. |
 | Deployment recreated, same namespace/name | The new object has a new UID, so the old record no longer matches: `pod-verify` reports an incarnation-mismatch `FAIL` until the new incarnation is attested. |
@@ -225,7 +225,7 @@ and redistributing its address to every consumer.
 | Image tag moved | Undetectable. The hash covers the tag string, not the digest. |
 | Publisher EOA lost | The registry becomes permanently unwritable. No recovery path. |
 | Operator attests itself | The watch is cluster-wide and does not exclude the operator's own namespace, so the manager's own Deployment is attested — when it runs in the cluster. |
-| Large cluster (thousands of Deployments) | Every converged Deployment costs one KMS call and one transaction. There is no batching, allowlist, quota, or backlog metric. A restart can re-enqueue everything. |
+| Large cluster (thousands of Deployments) | Every converged Deployment costs one KMS call and one transaction. There is no batching, allowlist or quota; `pod_publisher_pending_workloads` shows the backlog. A restart can re-enqueue everything. |
 
 ---
 
@@ -395,6 +395,58 @@ out of band.
 
 ---
 
+## Observability
+
+The publisher exports Prometheus metrics on the manager's metrics endpoint
+(`--metrics-bind-address`, default `:8080`) and drives the readiness probe.
+Metrics carry no per-workload labels.
+
+A workload is **settled** when the revision it wants is confirmed on chain and
+no transaction it sent is unresolved; the publisher then does no more work for
+it. It is **pending** when a revision has been desired and it is not settled.
+A workload confirmed by a read while one of its sent transactions is still
+unresolved is pending.
+
+| Metric | Type | Meaning |
+|---|---|---|
+| `pod_publisher_is_leader` | gauge | 1 once this instance has started publishing (it was elected leader, or runs without leader election), else 0. |
+| `pod_publisher_pending_workloads` | gauge | Pending workloads, at scrape time. |
+| `pod_publisher_unresolved_transactions` | gauge | Sent transactions whose own outcome has not been seen, across all workloads, including those for superseded revisions. |
+| `pod_publisher_oldest_pending_seconds` | gauge | Longest time any workload has been pending, counted from the later of when it became pending and when this instance became leader. 0 if none. |
+| `pod_publisher_blocked` | gauge | 1 if the most recent in-flight check found a transaction of ours that nothing tracks, or could not read the nonces; else 0. 0 before the first check. |
+| `pod_publisher_last_publish_timestamp_seconds` | gauge | Unix time when a wait on one of our transactions last reported mined success (send path or re-check, any revision). 0 if never. |
+| `pod_publisher_last_confirmation_timestamp_seconds` | gauge | Unix time when the revision still desired was last confirmed, by its receipt or by a matching chain read. 0 if never. |
+| `pod_publisher_prepares_total` | counter | Transactions prepared. Reusing the prepared transaction on a retry is not counted. |
+| `pod_publisher_sends_total{kind,outcome}` | counter | Send calls. `kind` is `first` or `resend`; `outcome` is `accepted`, `unknown` or `error`. |
+| `pod_publisher_wait_outcomes_total{outcome}` | counter | Wait calls, including re-checks of earlier transactions: `mined`, `reverted`, `nonce_taken`, `unknown`, or `error` when the call itself failed. |
+| `pod_publisher_operation_errors_total{stage}` | counter | Errors returned by `sign` (KMS), `latest` (either chain read), `inflight`, `prepare`, `send`, `wait`. |
+| `pod_publisher_confirmation_duration_seconds` | histogram | One observation each time a workload goes from pending to settled: how long it was pending (as leader). Buckets 1s to 1h. |
+
+A newer revision does not restart a workload's pending clock; the clock stops
+only when the workload settles. Retries add to the counters and do not touch
+the clock.
+
+**Readiness.** `/readyz` fails when this instance is the leader and some
+workload has been pending for longer than `--publisher-stall-threshold`
+(default `15m`; exactly the threshold is still ready; `0` disables the check; a
+negative value is rejected at startup). A standby is always ready, and time
+pending before an instance became leader is not counted. The check reads only
+in-memory state.
+
+Not ready means some workload has not settled for the threshold. That can be a
+fault (KMS, RPC, a stuck or untracked transaction) or a Deployment that keeps
+changing faster than it can be published (churn); the probe cannot tell which.
+Use the error counters and `blocked` to tell them apart.
+
+**Liveness** stays `healthz.Ping` on purpose: restarting loses the publisher's
+in-memory state and fixes none of what readiness reports.
+
+Counters reset on restart, and time pending before a restart is lost: the
+re-enqueued workloads start their clocks again. No dashboards or alert rules
+ship with this repository.
+
+---
+
 ## Known gaps
 
 Verify against the code before relying on this list.
@@ -477,8 +529,13 @@ Verify against the code before relying on this list.
   restart is corrected (`TestRestartWithPendingSupersededTx`). A transaction
   the node does not hold (evicted, or sent through another node) is not seen by
   this check.
-- **A failing pipeline looks healthy.** Readiness is `healthz.Ping`, and there
-  are no metrics for pending work, signing or publication.
+- **A failing pipeline is reported, not diagnosed.** The leader's readiness
+  fails once a workload has been pending longer than
+  `--publisher-stall-threshold`, and `pod_publisher_*` metrics count errors by
+  stage (see [Observability](#observability)). Readiness cannot tell a fault
+  from a Deployment that keeps changing, names no workload, and loses pending
+  time across a restart. No dashboard or alert rules ship, and liveness stays
+  `healthz.Ping`.
 - **Every Deployment in the cluster is attested**, including the operator's own
   when it runs in-cluster. There is no opt-in or namespace selection.
 - **The KMS key cannot be rotated** without every existing record failing
