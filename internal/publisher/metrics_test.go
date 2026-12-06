@@ -20,6 +20,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -491,7 +492,9 @@ func TestBlockedGauge(t *testing.T) {
 }
 
 // TestScrapeDuringProcessing scrapes and runs the ready check from another
-// goroutine while passes run. It asserts little; its value is under -race.
+// goroutine while passes run, for -race. Overlap is guaranteed, not left to the
+// scheduler: every Wait (called mid-pass, after markSent, without p.mu held)
+// holds the worker until the scraper completes at least one more scrape.
 func TestScrapeDuringProcessing(t *testing.T) {
 	e := newMetricsEnv(t)
 	ctx := context.Background()
@@ -501,9 +504,15 @@ func TestScrapeDuringProcessing(t *testing.T) {
 		t.Fatalf("NewReadyCheck: %v", err)
 	}
 
+	var scrapes, gatherErrs, overlapped atomic.Int64
+	e.c.onWait = func(_ *fakeChain, _ PreparedTx) {
+		for s := scrapes.Load(); scrapes.Load() == s; {
+			runtime.Gosched()
+		}
+		overlapped.Add(1)
+	}
+
 	done := make(chan struct{})
-	first := make(chan struct{})
-	var scrapes atomic.Int64
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -514,19 +523,14 @@ func TestScrapeDuringProcessing(t *testing.T) {
 				return
 			default:
 			}
+			// Never exit early: the worker may be waiting for the next scrape.
 			if _, err := e.reg.Gather(); err != nil {
-				t.Errorf("gather: %v", err)
-				return
+				gatherErrs.Add(1)
 			}
 			_ = check(nil)
-			if scrapes.Add(1) == 1 {
-				close(first)
-			}
+			scrapes.Add(1)
 		}
 	}()
-	// Start processing only once the scraper is running, so the two overlap.
-	<-first
-	startScrapes := scrapes.Load()
 
 	names := []string{"api", "web", "worker"}
 	for i := 0; i < 30; i++ {
@@ -541,11 +545,13 @@ func TestScrapeDuringProcessing(t *testing.T) {
 		e.clock.Advance(time.Second)
 		drainQueue(ctx, e.p, 10)
 	}
-	duringProcessing := scrapes.Load() - startScrapes
 	close(done)
 	wg.Wait()
-	if duringProcessing < 1 {
-		t.Fatalf("no scrape ran while passes were running")
+	if n := gatherErrs.Load(); n > 0 {
+		t.Fatalf("Gather failed %d time(s)", n)
+	}
+	if overlapped.Load() == 0 {
+		t.Fatalf("no pass reached Wait, so no scrape was forced to overlap one")
 	}
 }
 

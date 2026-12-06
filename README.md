@@ -436,10 +436,11 @@ in-memory state.
 Not ready means some workload has not settled for the threshold. That can be a
 fault (KMS, RPC, a stuck or untracked transaction) or a Deployment that keeps
 changing faster than it can be published (churn); the probe cannot tell which.
-Rising error counters or `blocked` point to a fault, but they carry no workload
-label and `blocked` reflects only the most recent check, so they do not say
-which workload is stuck or rule churn out. The publisher's logs name the
-workload.
+Rising error counters or `blocked` are aggregate clues, not a diagnosis: they
+carry no workload label, `blocked` reflects only the most recent check (and is
+also 1, as expected, while a transaction left pending by a restart clears), and
+neither rules churn out. Most publisher log lines name the Deployment; a failed
+chain read is reported by the generic retry line, which does not.
 
 **Liveness** stays `healthz.Ping` on purpose: restarting loses the publisher's
 in-memory state and fixes none of what readiness reports.
