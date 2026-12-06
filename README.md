@@ -439,8 +439,9 @@ changing faster than it can be published (churn); the probe cannot tell which.
 Rising error counters or `blocked` are aggregate clues, not a diagnosis: they
 carry no workload label, `blocked` reflects only the most recent check (and is
 also 1, as expected, while a transaction left pending by a restart clears), and
-neither rules churn out. Most publisher log lines name the Deployment; a failed
-chain read is reported by the generic retry line, which does not.
+neither rules churn out. Most publisher log lines name the Deployment; when the
+first chain read of a pass fails, the generic retry line reports the error
+without it.
 
 **Liveness** stays `healthz.Ping` on purpose: restarting loses the publisher's
 in-memory state and fixes none of what readiness reports.

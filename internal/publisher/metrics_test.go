@@ -20,7 +20,6 @@ import (
 	"context"
 	"errors"
 	"reflect"
-	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -491,10 +490,11 @@ func TestBlockedGauge(t *testing.T) {
 	e.expect(t, 0, mPending)
 }
 
-// TestScrapeDuringProcessing scrapes and runs the ready check from another
-// goroutine while passes run, for -race. Overlap is guaranteed, not left to the
-// scheduler: every Wait (called mid-pass, after markSent, without p.mu held)
-// holds the worker until the scraper completes at least one more scrape.
+// TestScrapeDuringProcessing is a stress test for -race: a goroutine scrapes and
+// runs the ready check continuously while passes run. Overlap is left to the
+// scheduler on purpose. Forcing it would need synchronisation between the two
+// sides, and that synchronisation would order exactly the accesses the race
+// detector is meant to check. The job runs it 20 times under -race.
 func TestScrapeDuringProcessing(t *testing.T) {
 	e := newMetricsEnv(t)
 	ctx := context.Background()
@@ -504,15 +504,10 @@ func TestScrapeDuringProcessing(t *testing.T) {
 		t.Fatalf("NewReadyCheck: %v", err)
 	}
 
-	var scrapes, gatherErrs, overlapped atomic.Int64
-	e.c.onWait = func(_ *fakeChain, _ PreparedTx) {
-		for s := scrapes.Load(); scrapes.Load() == s; {
-			runtime.Gosched()
-		}
-		overlapped.Add(1)
-	}
+	var scrapes, gatherErrs atomic.Int64
 
 	done := make(chan struct{})
+	started := make(chan struct{})
 	var wg sync.WaitGroup
 	wg.Add(1)
 	go func() {
@@ -523,14 +518,19 @@ func TestScrapeDuringProcessing(t *testing.T) {
 				return
 			default:
 			}
-			// Never exit early: the worker may be waiting for the next scrape.
+			// Keep scraping until done; errors are counted and asserted after.
 			if _, err := e.reg.Gather(); err != nil {
 				gatherErrs.Add(1)
 			}
 			_ = check(nil)
-			scrapes.Add(1)
+			if scrapes.Add(1) == 1 {
+				close(started)
+			}
 		}
 	}()
+	// Only the start is synchronised, so the scraper is running before the
+	// passes begin; nothing orders its reads against the passes themselves.
+	<-started
 
 	names := []string{"api", "web", "worker"}
 	for i := 0; i < 30; i++ {
@@ -549,9 +549,6 @@ func TestScrapeDuringProcessing(t *testing.T) {
 	wg.Wait()
 	if n := gatherErrs.Load(); n > 0 {
 		t.Fatalf("Gather failed %d time(s)", n)
-	}
-	if overlapped.Load() == 0 {
-		t.Fatalf("no pass reached Wait, so no scrape was forced to overlap one")
 	}
 }
 
