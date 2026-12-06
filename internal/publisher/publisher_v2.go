@@ -58,8 +58,15 @@ import (
 //   - A confirmation lasts only while the chain agrees with it. A successful
 //     read that does not show the desired revision with our valid signature
 //     drops it. A confirmation can still be taken from a mined receipt (see
-//     above), and a write we do not track after the last read goes unseen
-//     until something reads again.
+//     above).
+//   - A transaction from our account that we do not track blocks first sends
+//     and confirmations. A pass is blocked when the node reports a nonce in
+//     [latest, pending) that no sent handle holds, or when that read fails.
+//     A blocked pass drops any earlier confirmation, sends nothing for the
+//     first time (an attempt already sent may be resent), confirms nothing,
+//     and ends in an error, so the workload is retried and its next pass reads
+//     the chain (or, if a newer revision arrived, ends so that one is processed). Only what this node holds as executable is seen. A workload
+//     already idle is not woken; a restart re-enqueues every workload.
 //   - Superseded work is abandoned before it is sent, not after. A sent
 //     transaction cannot be recalled.
 //   - The chain is queried before the first Prepare, always. That is also what
@@ -130,9 +137,12 @@ type OnChain struct {
 }
 
 // PreparedTx is an opaque handle to a signed, unsent transaction. The publisher
-// never inspects it; it only needs to hold the same one across retries.
+// holds the same one across retries; it reads only its hash and its nonce.
 type PreparedTx interface {
 	Hash() string
+	// Nonce is the signed transaction's nonce. It is how a tracked handle is
+	// told apart from a transaction of ours that we do not track.
+	Nonce() uint64
 }
 
 // SendOutcome and WaitOutcome mirror the chain package's vocabulary without
@@ -164,6 +174,24 @@ type ChainV2 interface {
 	// sent at all.
 	Send(ctx context.Context, p PreparedTx) (SendOutcome, error)
 	Wait(ctx context.Context, p PreparedTx) (WaitOutcome, error)
+	// InFlight reports our account's nonce at the latest block and its
+	// pending nonce. Our executable transactions in this node's mempool hold
+	// the nonces in [latest, pending). One queued behind a nonce gap is not
+	// counted, and neither is one held only by another node.
+	InFlight(ctx context.Context) (latest, pending uint64, err error)
+}
+
+// untrackedNonce reports whether some nonce n with latest <= n < pending is
+// not in tracked. It compares nonces, not counts: a tracked handle that holds
+// no pending nonce (evicted, or mined but not yet waited on) must not hide an
+// untracked one.
+func untrackedNonce(latest, pending uint64, tracked map[uint64]bool) bool {
+	for n := latest; n < pending; n++ {
+		if !tracked[n] {
+			return true
+		}
+	}
+	return false
 }
 
 type workloadState struct {
@@ -387,6 +415,19 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 		}
 	}
 
+	// Look for transactions of ours that nothing here tracks: left over from
+	// before a restart, or sent by another writer with the same key. One of
+	// them may write after the read below. Read before it, so one that mines in
+	// between is still seen as in flight here.
+	blocked := p.untrackedInFlight(ctx, rev.desired.Label)
+	if blocked {
+		// A confirmation from an earlier pass is no longer evidence: the
+		// untracked transaction may write after any read. Dropping it makes
+		// every retry read the chain again; snapshot would otherwise skip the
+		// workload once nothing tracked is left in sent.
+		p.dropConfirmed(id)
+	}
+
 	// Always ask the chain first. This is what makes a restart safe: every
 	// attempt in memory is gone, but the record is not, so a workload already
 	// published is never published again.
@@ -410,7 +451,7 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 						rev.desired.Label, rev.prepared.Hash())
 				}
 			}
-			return p.finish(id, p.confirm(id, rev))
+			return p.confirmUnlessBlocked(id, rev, blocked)
 		}
 		// Every field matches and the signature does not verify. Something
 		// wrote our fingerprint over a signature we did not make. Publishing a
@@ -418,6 +459,15 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 		// cannot remove the bad one.
 		p.log.Info("on-chain record matches this revision but its signature does not verify; republishing",
 			"deployment", rev.desired.Label)
+	}
+
+	if blocked && (rev.prepared == nil || rev.sentIndex(rev.prepared) < 0) {
+		// No first send while an untracked transaction can still change the
+		// record: neither a new attempt nor one prepared earlier and never
+		// sent. Resending an attempt already sent is still allowed; it holds
+		// its nonce either way.
+		return false, fmt.Errorf("not preparing a publish for %s: a transaction we do not track is in flight; retrying",
+			rev.desired.Label)
 	}
 
 	prepared, err := p.prepareOnce(ctx, id, rev)
@@ -469,7 +519,7 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 			"hashVersion", rev.desired.Version.String(),
 			"tx", prepared.Hash())
 		if !p.resolve(id, prepared, outcome) {
-			return p.finish(id, p.confirm(id, rev))
+			return p.confirmUnlessBlocked(id, rev, blocked)
 		}
 		// Another of our transactions landed while this one was unresolved, so
 		// this receipt does not say which of them the chain holds. Only a read
@@ -503,13 +553,27 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 		p.recordIsOurs(rev.desired, latest.Signature) {
 		p.log.Info("attestation recovered by reconciliation; receipt was lost",
 			"deployment", rev.desired.Label, "tx", prepared.Hash())
-		return p.finish(id, p.confirm(id, rev))
+		return p.confirmUnlessBlocked(id, rev, blocked)
 	}
 	if outcome == WaitMinedSuccess {
 		return false, fmt.Errorf("publish for %s mined (tx %s) but the chain holds another record; re-reading",
 			rev.desired.Label, prepared.Hash())
 	}
 	return false, fmt.Errorf("publish outcome unknown for %s (tx %s)", rev.desired.Label, prepared.Hash())
+}
+
+// confirmUnlessBlocked confirms rev and ends the pass, unless a transaction we
+// do not track was in flight when the pass checked, or the check
+// failed. Then nothing is confirmed:
+// confirm would record the key even if a newer Enqueue had arrived meanwhile,
+// and that record would let snapshot skip the next read after the untracked
+// transaction mines. The error sends the workload back through the
+// rate-limited queue, so its next pass reads the chain again.
+func (p *PublisherV2) confirmUnlessBlocked(id [32]byte, rev workloadState, blocked bool) (bool, error) {
+	if blocked {
+		return false, fmt.Errorf("record matches, but a transaction we do not track is in flight; not confirming, re-reading")
+	}
+	return p.finish(id, p.confirm(id, rev))
 }
 
 // finish ends a pass that confirmed. Work stops only when nothing sent is
@@ -529,6 +593,38 @@ func (p *PublisherV2) finish(id [32]byte, again bool) (bool, error) {
 		return false, fmt.Errorf("confirmed, but %d sent transaction(s) are unresolved; re-checking", n)
 	}
 	return false, nil
+}
+
+// untrackedInFlight reports whether the node's nonces show a transaction of
+// ours at a nonce that no workload's sent handle holds. It sees only what this
+// node counts in its pending nonce (executable transactions in its mempool).
+// A failed read counts as one: it fails closed.
+func (p *PublisherV2) untrackedInFlight(ctx context.Context, label string) bool {
+	latest, pending, err := p.chain.InFlight(ctx)
+	if err != nil {
+		p.log.Info("cannot read in-flight nonces; not starting new work",
+			"deployment", label, "error", err.Error())
+		return true
+	}
+	if untrackedNonce(latest, pending, p.trackedNonces()) {
+		p.log.Info("a transaction we do not track is in flight; not starting new work",
+			"deployment", label, "latestNonce", latest, "pendingNonce", pending)
+		return true
+	}
+	return false
+}
+
+// trackedNonces returns the nonce of every sent handle of every workload.
+func (p *PublisherV2) trackedNonces() map[uint64]bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	tracked := make(map[uint64]bool)
+	for _, st := range p.state {
+		for _, s := range st.sent {
+			tracked[s.tx.Nonce()] = true
+		}
+	}
+	return tracked
 }
 
 // snapshot copies the desired revision under lock.
@@ -616,6 +712,16 @@ func (p *PublisherV2) forgetConfirmed(id [32]byte, seq uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if st, ok := p.state[id]; ok && st.seq == seq {
+		st.confirmed = nil
+	}
+}
+
+// dropConfirmed drops the confirmation whatever revision is desired. Like
+// forgetConfirmed, it only makes the next pass read the chain.
+func (p *PublisherV2) dropConfirmed(id [32]byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st, ok := p.state[id]; ok {
 		st.confirmed = nil
 	}
 }

@@ -213,7 +213,7 @@ and redistributing its address to every consumer.
 | Situation | Behavior |
 |---|---|
 | Rollout in progress | Not attested until converged. The operator never slows the rollout. If it never converges, there is no attestation and no specific alarm. |
-| Operator restart | Publisher state is in memory and is lost. On restart the informer relists and every converged Deployment is re-enqueued; the publisher reads the chain first and does not republish a record that already matches and verifies. A transaction still pending at restart is forgotten, so it may be published a second time (same content, extra gas). |
+| Operator restart | Publisher state is in memory and is lost. On restart the informer relists and every converged Deployment is re-enqueued; the publisher reads the chain first and does not republish a record that already matches and verifies. A transaction still pending at restart is no longer tracked, but the node still reports its nonce as in flight from our account, as long as it is executable in that node's mempool. While it does, the publisher sends nothing for the first time, drops any earlier confirmation and reads the chain again on every retry instead of stopping on a matching record; once it mines, the next read decides, and the current revision is republished if needed (`TestRestartWithPendingSupersededTx`, against a node). This relies on the node's mempool view: see Known gaps. |
 | Two replicas, `--leader-elect` | Only the leader publishes. `config/manager/manager.yaml` runs one replica with `--leader-elect` set. |
 | Two replicas, no leader election | Both observe, sign, and publish: duplicate gas and nonce contention. The binary defaults to `--leader-elect=false`; safety depends on the entry point. |
 | KMS throttled or IAM denied | Retried with 1s–5m backoff, indefinitely. **Liveness and readiness stay green.** A permanently broken attestor looks healthy. |
@@ -437,13 +437,31 @@ Verify against the code before relying on this list.
   transactions are waited on again on every retry, and with the real chain
   adapter a pending one can hold the single publisher worker for up to the publish
   timeout, plus a short nonce check after it.
-- **Writes we do not track after the last read go unseen.** Any successful read that
-  does not show the desired revision with our valid signature drops a cached
-  confirmation, but if another transaction signed by the same account writes
-  after the last read and the workload's own transaction then reverts, nothing
-  reads again until the Deployment changes. This needs a second writer with the
-  same key or a transaction left over from before a restart; the planned fix is
-  a gate on transactions in flight from our account that we do not track.
+- **Untracked transactions are seen only through one node's nonces, and only
+  by workloads still being processed.** Every publisher pass reads our account's
+  nonce at the latest block and its pending nonce. Any nonce in that range that
+  no sent transaction of ours holds is a transaction we do not track (left over
+  from a restart, or from a second writer with the same key). While one is in
+  flight, nothing is sent for the first time (an attempt already sent may be
+  resent), any earlier confirmation is dropped, and a matching record does not
+  end the work: the pass ends in an error and the workload is retried through
+  the rate-limited queue, reading the chain again (unless a newer revision
+  arrived, which is then processed instead). A failed nonce read counts
+  the same way. Covered by `TestUntrackedNonce`, `TestUntrackedInFlightBlocksPrepare`,
+  `TestUntrackedInFlightKeepsConfirmedWorkloadReading`,
+  `TestTrackedInFlightDoesNotBlock`, `TestInFlightErrorFailsClosed`,
+  `TestRollbackDuringBlockedPassDoesNotConfirm`,
+  `TestBlockedPassDropsEarlierConfirmation`,
+  `TestBlockedPassDoesNotFirstSendPreparedAttempt` and
+  `TestNoncesReportsPending`. What remains: an untracked transaction that never
+  mines blocks all publishing until it mines or leaves the mempool, and there is
+  no fee bumping. The pending nonce is one node's mempool view and counts only executable
+  transactions: one queued behind a nonce gap, or held only by another node, is
+  not seen. Each pass costs two extra RPC reads. A
+  workload that is already idle is not woken by a later untracked transaction,
+  so a second writer's write to an idle workload's record goes unseen until the
+  Deployment changes or the operator restarts. A restart re-enqueues every
+  workload, which is what covers a transaction left pending at restart.
 - **Chain reads are assumed to be up to date.** After a receipt is returned,
   the publisher assumes the next read of the record reflects it. That holds on a
   single node without a chain reorganisation. A load-balanced RPC endpoint can
@@ -452,10 +470,13 @@ Verify against the code before relying on this list.
 - **`pod-verify` checks declared configuration, not convergence.** It does not
   read rollout status or `paused` (see
   [What PASS does not mean](#what-pass-does-not-mean)).
-- **Pending transactions do not survive a restart** and may be published twice.
-  This includes a superseded transaction during a rollback: if it mines after a
-  restart, the chain can hold the newer revision until the Deployment changes
-  again or the operator restarts.
+- **Pending transactions are not remembered across a restart.** The
+  publisher sees them only as untracked nonces at the node (see above). While
+  the node reports one, nothing is sent for the first time and every
+  re-enqueued workload is retried and reads the chain again, so a superseded transaction that mines after a
+  restart is corrected (`TestRestartWithPendingSupersededTx`). A transaction
+  the node does not hold (evicted, or sent through another node) is not seen by
+  this check.
 - **A failing pipeline looks healthy.** Readiness is `healthz.Ping`, and there
   are no metrics for pending work, signing or publication.
 - **Every Deployment in the cluster is attested**, including the operator's own

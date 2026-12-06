@@ -95,6 +95,27 @@ contract are not readable by this version.
   needed. Nothing else is cleared and nothing is prepared or sent by that step
   alone. Covered by `TestRevertAfterCachedConfirmationRereads` and
   `TestInvalidRecordAfterCachedConfirmationRereads`.
+- A superseded transaction still pending when the operator restarted could
+  mine after the new process had read and confirmed the older record, leaving
+  the newer revision on chain (G11). Nothing tracked it, so nothing read the chain
+  again. Each publisher pass now reads our account's nonce at the latest block
+  and its pending nonce (`ClientV2.Nonces`) before reading the record. If a
+  nonce in that range is held by no sent transaction we track, or the read
+  fails, the pass is blocked: it drops any earlier confirmation, sends nothing
+  for the first time (resending an attempt already sent is still allowed),
+  confirms nothing, and ends in an error, so the workload is retried through the
+  rate-limited queue and reads the chain again (a pass superseded by a newer
+  revision ends without one, and the newer revision is processed instead). A rollback during a blocked pass
+  cannot leave a confirmation behind (`TestRollbackDuringBlockedPassDoesNotConfirm`),
+  nor can one from an earlier pass (`TestBlockedPassDropsEarlierConfirmation`),
+  and an attempt prepared but never sent is not sent while blocked
+  (`TestBlockedPassDoesNotFirstSendPreparedAttempt`). Nonces are compared, not counts, so a
+  tracked transaction that is no longer pending cannot hide an untracked one.
+  Covered by `TestRestartWithPendingSupersededTx` (against a node),
+  `TestNoncesReportsPending`, `TestUntrackedNonce`,
+  `TestUntrackedInFlightBlocksPrepare`,
+  `TestUntrackedInFlightKeepsConfirmedWorkloadReading`,
+  `TestTrackedInFlightDoesNotBlock` and `TestInFlightErrorFailsClosed`.
 
 ### Known limitations
 - `pod-verify` checks the Deployment's declared configuration. It does not
@@ -123,8 +144,12 @@ contract are not readable by this version.
   can stay uncorrected until something triggers a fresh check, such as the next
   change to that Deployment.
 - The record of unresolved transactions is held in memory only. After a
-  restart during a rollback, a superseded transaction that mines later is not
-  corrected until the Deployment changes again or the operator restarts.
+  restart, transactions of ours are seen only as untracked nonces in one node's
+  mempool view: one that node does not hold is not seen. An untracked
+  transaction that never mines blocks all publishing until it mines or leaves
+  the mempool (no fee bumping). Each pass costs two extra RPC reads. A workload
+  that is already idle is not woken by a later untracked transaction, for
+  example one from a second writer with the same key.
 - Literal environment variable values, referenced ConfigMap and Secret
   contents, and the bytes behind an image tag are not hashed. See the README.
 

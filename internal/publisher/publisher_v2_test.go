@@ -89,9 +89,13 @@ func (f *fakeSigner) sign(t *testing.T, p *PublisherV2, d Desired) []byte {
 	return sig
 }
 
-type fakeTx struct{ hash string }
+type fakeTx struct {
+	hash  string
+	nonce uint64
+}
 
-func (f fakeTx) Hash() string { return f.hash }
+func (f fakeTx) Hash() string  { return f.hash }
+func (f fakeTx) Nonce() uint64 { return f.nonce }
 
 // fakeChain is scripted per test. Each hook may mutate the record, which is how
 // "the transaction mined late" and "the receipt was lost" are expressed.
@@ -116,6 +120,8 @@ type fakeChain struct {
 	waitFor func(PreparedTx) WaitOutcome
 	// sendErrFor, when set, decides each Send's error instead of sendErr.
 	sendErrFor func(PreparedTx) error
+	// inFlight, when set, decides what InFlight reports. nil means 0, 0, nil.
+	inFlight func() (latest, pending uint64, err error)
 }
 
 func (c *fakeChain) Latest(_ context.Context, _ [32]byte) (OnChain, error) {
@@ -137,7 +143,7 @@ func (c *fakeChain) Prepare(_ context.Context, _ [32]byte, key RevisionKey, sig 
 		return nil, errors.New("refusing to prepare an empty signature")
 	}
 	c.prepares++
-	tx := fakeTx{hash: fmt.Sprintf("0xtx%d-cfg%x", c.prepares, key.ConfigHash[0])}
+	tx := fakeTx{hash: fmt.Sprintf("0xtx%d-cfg%x", c.prepares, key.ConfigHash[0]), nonce: uint64(c.prepares - 1)}
 	c.prepared = append(c.prepared, tx)
 	return tx, nil
 }
@@ -170,6 +176,16 @@ func (c *fakeChain) Wait(_ context.Context, p PreparedTx) (WaitOutcome, error) {
 		hook(c, p)
 	}
 	return out, nil
+}
+
+func (c *fakeChain) InFlight(_ context.Context) (uint64, uint64, error) {
+	c.mu.Lock()
+	f := c.inFlight
+	c.mu.Unlock()
+	if f == nil {
+		return 0, 0, nil
+	}
+	return f()
 }
 
 func (c *fakeChain) setRecord(k RevisionKey, sig []byte) {

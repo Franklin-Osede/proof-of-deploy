@@ -105,6 +105,19 @@ func (a chainV2Adapter) Wait(ctx context.Context, p PreparedTx) (WaitOutcome, er
 	}
 }
 
+// InFlight reads the account's nonces through ClientV2.Nonces. The method is
+// asserted rather than added to ChainV2Client, so clients that predate it keep
+// compiling; one without it is an error, and the publisher then fails closed.
+func (a chainV2Adapter) InFlight(ctx context.Context) (latest, pending uint64, err error) {
+	n, ok := a.c.(interface {
+		Nonces(ctx context.Context) (latest, pending uint64, err error)
+	})
+	if !ok {
+		return 0, 0, fmt.Errorf("publisher: chain client %T cannot report in-flight nonces", a.c)
+	}
+	return n.Nonces(ctx)
+}
+
 // prepared recovers the chain's own type. Anything else is a wiring fault: a
 // handle from a different backend can never be sent by this one.
 func prepared(p PreparedTx) (*chain.PreparedPublish, error) {
