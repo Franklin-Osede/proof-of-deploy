@@ -93,6 +93,12 @@ type PublisherV2 struct {
 	mu    sync.Mutex
 	state map[[32]byte]*workloadState
 	seq   uint64
+
+	// Observability only; nothing in the state machine reads these. now is the
+	// clock for pendingSince and timestamps (tests replace it). obs holds the
+	// leader flag (guarded by mu) and the per-instance Prometheus metrics.
+	now func() time.Time
+	obs *observability
 }
 
 // Desired is what the reconciler asks for: an identity and the state observed
@@ -210,6 +216,10 @@ type workloadState struct {
 	// remain, a confirmation is only what the last read showed, so the chain
 	// keeps being read. prepared, when sent, is one of these entries.
 	sent []sentTx
+
+	// pendingSince is when this workload last became pending (see noteState),
+	// zero while settled. Written only by noteState, read only by metrics.
+	pendingSince time.Time
 }
 
 // sentTx is a transaction that may be on its way to the chain.
@@ -254,6 +264,9 @@ func NewV2(signer Signer, chain ChainV2, log logr.Logger) (*PublisherV2, error) 
 		fingerprint: attest.PublicKeyFingerprintBytes(der),
 		pub:         pub,
 		state:       make(map[[32]byte]*workloadState),
+
+		now: time.Now,
+		obs: newObservability(),
 	}, nil
 }
 
@@ -342,6 +355,7 @@ func (p *PublisherV2) Enqueue(d Desired) error {
 	// What was confirmed described the chain before the revision now being
 	// replaced could be sent. It is no longer evidence of what the chain holds.
 	st.confirmed = nil
+	p.noteState(workloadID)
 	p.mu.Unlock()
 
 	p.queue.Add(workloadID)
@@ -362,6 +376,7 @@ func (p *PublisherV2) NeedLeaderElection() bool { return true }
 
 // Start runs the worker until ctx is cancelled.
 func (p *PublisherV2) Start(ctx context.Context) error {
+	p.becomeLeader()
 	p.log.Info("attestation publisher started")
 	go func() {
 		<-ctx.Done()
@@ -420,6 +435,7 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	// them may write after the read below. Read before it, so one that mines in
 	// between is still seen as in flight here.
 	blocked := p.untrackedInFlight(ctx, rev.desired.Label)
+	p.observeBlocked(blocked)
 	if blocked {
 		// A confirmation from an earlier pass is no longer evidence: the
 		// untracked transaction may write after any read. Dropping it makes
@@ -432,6 +448,7 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	// attempt in memory is gone, but the record is not, so a workload already
 	// published is never published again.
 	onchain, err := p.chain.Latest(ctx, id)
+	p.countStageError(stageLatest, err)
 	if err != nil {
 		return false, fmt.Errorf("reading current attestation: %w", err)
 	}
@@ -488,6 +505,7 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	}
 
 	sent, err := p.chain.Send(ctx, prepared)
+	p.observeSend(fresh, sent, err)
 	switch {
 	case err != nil && fresh:
 		// Nothing was sent; this is a fault, not uncertainty.
@@ -508,6 +526,7 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	}
 
 	outcome, err := p.chain.Wait(ctx, prepared)
+	p.observeWait(outcome, err)
 	if err != nil {
 		return false, fmt.Errorf("waiting for publish: %w", err)
 	}
@@ -546,6 +565,7 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	// settle it. Reconcile immediately so a lost receipt does not cost a whole
 	// backoff cycle.
 	latest, lerr := p.chain.Latest(ctx, id)
+	p.countStageError(stageLatest, lerr)
 	if lerr == nil && !(latest.Exists && latest.Key == rev.key && p.recordIsOurs(rev.desired, latest.Signature)) {
 		p.forgetConfirmed(id, rev.seq)
 	}
@@ -601,6 +621,7 @@ func (p *PublisherV2) finish(id [32]byte, again bool) (bool, error) {
 // A failed read counts as one: it fails closed.
 func (p *PublisherV2) untrackedInFlight(ctx context.Context, label string) bool {
 	latest, pending, err := p.chain.InFlight(ctx)
+	p.countStageError(stageInFlight, err)
 	if err != nil {
 		p.log.Info("cannot read in-flight nonces; not starting new work",
 			"deployment", label, "error", err.Error())
@@ -657,18 +678,23 @@ func (p *PublisherV2) prepareOnce(ctx context.Context, id [32]byte, rev workload
 			return nil, fmt.Errorf("building signing digest: %w", err)
 		}
 		sig, err = p.signer.SignDigest(ctx, digest)
+		p.countStageError(stageSign, err)
 		if err != nil {
 			return nil, fmt.Errorf("signing: %w", err)
 		}
 	}
 
 	prepared, err := p.chain.Prepare(ctx, id, rev.key, sig)
+	p.countStageError(stagePrepare, err)
 	if err != nil {
 		return nil, fmt.Errorf("preparing publish: %w", err)
 	}
+	// Only a handle Prepare actually returned is counted; reuse returned above.
+	p.obs.prepares.Inc()
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.noteState(id)
 	st, ok := p.state[id]
 	if ok && st.seq == rev.seq {
 		st.signature = sig
@@ -685,6 +711,7 @@ func (p *PublisherV2) prepareOnce(ctx context.Context, id [32]byte, rev workload
 func (p *PublisherV2) confirm(id [32]byte, rev workloadState) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.noteState(id)
 	st, ok := p.state[id]
 	if !ok {
 		return false
@@ -696,6 +723,7 @@ func (p *PublisherV2) confirm(id [32]byte, rev workloadState) bool {
 		// but it is not what is wanted now.
 		return true
 	}
+	p.noteConfirmedCurrent()
 	// A sent attempt whose outcome is unknown is kept: it may still mine.
 	if st.prepared != nil && st.sentIndex(st.prepared) < 0 {
 		st.prepared = nil
@@ -711,6 +739,7 @@ func (p *PublisherV2) confirm(id [32]byte, rev workloadState) bool {
 func (p *PublisherV2) forgetConfirmed(id [32]byte, seq uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.noteState(id)
 	if st, ok := p.state[id]; ok && st.seq == seq {
 		st.confirmed = nil
 	}
@@ -721,6 +750,7 @@ func (p *PublisherV2) forgetConfirmed(id [32]byte, seq uint64) {
 func (p *PublisherV2) dropConfirmed(id [32]byte) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.noteState(id)
 	if st, ok := p.state[id]; ok {
 		st.confirmed = nil
 	}
@@ -731,6 +761,7 @@ func (p *PublisherV2) dropConfirmed(id [32]byte) {
 func (p *PublisherV2) markSent(id [32]byte, seq uint64, tx PreparedTx, key RevisionKey) (current, fresh bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.noteState(id)
 	st, ok := p.state[id]
 	if !ok || st.seq != seq {
 		return false, false
@@ -746,6 +777,7 @@ func (p *PublisherV2) markSent(id [32]byte, seq uint64, tx PreparedTx, key Revis
 func (p *PublisherV2) unmarkSent(id [32]byte, tx PreparedTx) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.noteState(id)
 	if st, ok := p.state[id]; ok {
 		if i := st.sentIndex(tx); i >= 0 {
 			st.sent = append(st.sent[:i:i], st.sent[i+1:]...)
@@ -757,6 +789,7 @@ func (p *PublisherV2) unmarkSent(id [32]byte, tx PreparedTx) {
 // it. A failed check is reported as unknown.
 func (p *PublisherV2) recheck(ctx context.Context, id [32]byte, tx PreparedTx) WaitOutcome {
 	outcome, err := p.chain.Wait(ctx, tx)
+	p.observeWait(outcome, err)
 	if err != nil {
 		p.log.V(1).Info("re-checking a sent transaction failed; it stays tracked", "tx", tx.Hash(), "error", err.Error())
 		return WaitUnknown
@@ -780,6 +813,7 @@ func (p *PublisherV2) resolve(id [32]byte, tx PreparedTx, outcome WaitOutcome) b
 	}
 	p.mu.Lock()
 	defer p.mu.Unlock()
+	defer p.noteState(id)
 	st, ok := p.state[id]
 	if !ok {
 		return false

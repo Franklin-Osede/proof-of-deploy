@@ -29,6 +29,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/healthz"
 	"sigs.k8s.io/controller-runtime/pkg/log/zap"
+	"sigs.k8s.io/controller-runtime/pkg/metrics"
 	metricsserver "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 
 	"github.com/franklin1014/proof-of-deploy/internal/attest"
@@ -58,6 +59,7 @@ func main() {
 		contractAddr         string
 		chainID              int64
 		clusterID            string
+		stallThreshold       time.Duration
 	)
 
 	flag.StringVar(&metricsAddr, "metrics-bind-address", ":8080", "The address the metrics endpoint binds to.")
@@ -74,6 +76,8 @@ func main() {
 		"EVM chain id. Default 84532 (Base Sepolia). Polygon Amoy is 80002.")
 	flag.StringVar(&clusterID, "cluster-id", os.Getenv("CLUSTER_ID"),
 		"Stable identity of this cluster, part of every workload ID. Must not change for the cluster's lifetime.")
+	flag.DurationVar(&stallThreshold, "publisher-stall-threshold", 15*time.Minute,
+		"Readiness fails on the leader once a workload has been pending (not settled on chain) for longer than this. 0 disables the check.")
 
 	opts := zap.Options{Development: true}
 	showVersion := flag.Bool("version", false, "Print the build version and exit.")
@@ -85,6 +89,11 @@ func main() {
 		return
 	}
 	ctrl.SetLogger(zap.New(zap.UseFlagOptions(&opts)))
+
+	if stallThreshold < 0 {
+		setupLog.Error(nil, "--publisher-stall-threshold must not be negative", "value", stallThreshold.String())
+		os.Exit(1)
+	}
 
 	if kmsKeyID == "" || ethRPCURL == "" || contractAddr == "" || clusterID == "" {
 		setupLog.Error(nil, "missing required configuration",
@@ -147,6 +156,15 @@ func main() {
 		setupLog.Error(err, "unable to initialize publisher")
 		os.Exit(1)
 	}
+	if err := pub.RegisterMetrics(metrics.Registry); err != nil {
+		setupLog.Error(err, "unable to register publisher metrics")
+		os.Exit(1)
+	}
+	publisherReady, err := pub.NewReadyCheck(stallThreshold)
+	if err != nil {
+		setupLog.Error(err, "invalid publisher stall threshold")
+		os.Exit(1)
+	}
 	if err := mgr.Add(pub); err != nil {
 		setupLog.Error(err, "unable to register publisher runnable")
 		os.Exit(1)
@@ -166,7 +184,9 @@ func main() {
 		setupLog.Error(err, "unable to set up health check")
 		os.Exit(1)
 	}
-	if err := mgr.AddReadyzCheck("readyz", healthz.Ping); err != nil {
+	// Liveness stays Ping: restarting loses the publisher's in-memory state and
+	// fixes none of what readiness reports.
+	if err := mgr.AddReadyzCheck("readyz", publisherReady); err != nil {
 		setupLog.Error(err, "unable to set up ready check")
 		os.Exit(1)
 	}

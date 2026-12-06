@@ -35,6 +35,25 @@ contract are not readable by this version.
   as a CI job.
 - Golden vectors for the v2 identity, incarnation and signing digest, checked
   in CI against an independent Python implementation.
+- Publisher observability. Prometheus metrics prefixed `pod_publisher_`
+  (leader, pending workloads, unresolved transactions, oldest pending age,
+  in-flight gate result, last publish and last confirmation times, prepares,
+  sends by kind and outcome, wait outcomes, errors by stage, and a
+  confirmation-duration histogram), with no per-workload labels. Readiness now
+  fails on the leader when a workload has been pending longer than the new
+  `--publisher-stall-threshold` (default 15m, 0 disables); liveness is still
+  `healthz.Ping`. The publisher's state machine is unchanged: the hooks are
+  additions only. Covered by `TestMetricsPublishPath`,
+  `TestMetricsResendIsNotAPrepare`, `TestMetricsErrorStages`,
+  `TestReconciliationConfirmCountsAsProgress`,
+  `TestPendingSinceSurvivesSupersede`, `TestIdleToPendingStartsTimer`,
+  `TestDroppedConfirmationRestartsTimer`, `TestReadinessLeaderAware`,
+  `TestReadinessStuckWorkloadDespiteProgress`, `TestReadinessRecovers`,
+  `TestBlockedGauge`, `TestScrapeDuringProcessing`,
+  `TestStallThresholdZeroDisables`, `TestNegativeThresholdRejected`,
+  `TestReadinessThresholdBoundary`, `TestStandbyTimeNotCounted`,
+  `TestConfirmedWithUnresolvedStaysPending` and
+  `TestNoteStateTouchesOnlyObservability`.
 
 ### Removed
 - The v1 publishing and verification path, the v1 contract, and
