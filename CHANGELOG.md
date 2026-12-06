@@ -104,7 +104,8 @@ contract are not readable by this version.
   fails, the pass is blocked: it drops any earlier confirmation, sends nothing
   for the first time (resending an attempt already sent is still allowed),
   confirms nothing, and ends in an error, so the workload is retried through the
-  rate-limited queue and reads the chain again. A rollback during a blocked pass
+  rate-limited queue and reads the chain again (a pass superseded by a newer
+  revision ends without one, and the newer revision is processed instead). A rollback during a blocked pass
   cannot leave a confirmation behind (`TestRollbackDuringBlockedPassDoesNotConfirm`),
   nor can one from an earlier pass (`TestBlockedPassDropsEarlierConfirmation`),
   and an attempt prepared but never sent is not sent while blocked

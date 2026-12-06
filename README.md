@@ -445,7 +445,8 @@ Verify against the code before relying on this list.
   flight, nothing is sent for the first time (an attempt already sent may be
   resent), any earlier confirmation is dropped, and a matching record does not
   end the work: the pass ends in an error and the workload is retried through
-  the rate-limited queue, reading the chain again. A failed nonce read counts
+  the rate-limited queue, reading the chain again (unless a newer revision
+  arrived, which is then processed instead). A failed nonce read counts
   the same way. Covered by `TestUntrackedNonce`, `TestUntrackedInFlightBlocksPrepare`,
   `TestUntrackedInFlightKeepsConfirmedWorkloadReading`,
   `TestTrackedInFlightDoesNotBlock`, `TestInFlightErrorFailsClosed`,

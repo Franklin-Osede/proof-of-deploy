@@ -65,7 +65,7 @@ import (
 //     A blocked pass drops any earlier confirmation, sends nothing for the
 //     first time (an attempt already sent may be resent), confirms nothing,
 //     and ends in an error, so the workload is retried and its next pass reads
-//     the chain. Only what this node holds as executable is seen. A workload
+//     the chain (or, if a newer revision arrived, ends so that one is processed). Only what this node holds as executable is seen. A workload
 //     already idle is not woken; a restart re-enqueues every workload.
 //   - Superseded work is abandoned before it is sent, not after. A sent
 //     transaction cannot be recalled.
@@ -563,7 +563,8 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 }
 
 // confirmUnlessBlocked confirms rev and ends the pass, unless a transaction we
-// do not track was in flight when the pass began. Then nothing is confirmed:
+// do not track was in flight when the pass checked, or the check
+// failed. Then nothing is confirmed:
 // confirm would record the key even if a newer Enqueue had arrived meanwhile,
 // and that record would let snapshot skip the next read after the untracked
 // transaction mines. The error sends the workload back through the
