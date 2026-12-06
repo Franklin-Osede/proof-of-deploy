@@ -59,12 +59,14 @@ import (
 //     read that does not show the desired revision with our valid signature
 //     drops it. A confirmation can still be taken from a mined receipt (see
 //     above).
-//   - A transaction from our account that we do not track blocks new attempts.
-//     While the node reports one in flight (a nonce in [latest, pending) that
-//     no sent handle holds), no new attempt is prepared and nothing is
-//     confirmed: the workload keeps reading the chain until the gap closes.
-//     A failed nonce read counts as blocked. A workload already idle is not
-//     woken by one; a restart re-enqueues every workload.
+//   - A transaction from our account that we do not track blocks first sends
+//     and confirmations. A pass is blocked when the node reports a nonce in
+//     [latest, pending) that no sent handle holds, or when that read fails.
+//     A blocked pass drops any earlier confirmation, sends nothing for the
+//     first time (an attempt already sent may be resent), confirms nothing,
+//     and ends in an error, so the workload is retried and its next pass reads
+//     the chain. Only what this node holds as executable is seen. A workload
+//     already idle is not woken; a restart re-enqueues every workload.
 //   - Superseded work is abandoned before it is sent, not after. A sent
 //     transaction cannot be recalled.
 //   - The chain is queried before the first Prepare, always. That is also what
@@ -418,6 +420,13 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 	// them may write after the read below. Read before it, so one that mines in
 	// between is still seen as in flight here.
 	blocked := p.untrackedInFlight(ctx, rev.desired.Label)
+	if blocked {
+		// A confirmation from an earlier pass is no longer evidence: the
+		// untracked transaction may write after any read. Dropping it makes
+		// every retry read the chain again; snapshot would otherwise skip the
+		// workload once nothing tracked is left in sent.
+		p.dropConfirmed(id)
+	}
 
 	// Always ask the chain first. This is what makes a restart safe: every
 	// attempt in memory is gone, but the record is not, so a workload already
@@ -452,10 +461,11 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 			"deployment", rev.desired.Label)
 	}
 
-	if blocked && rev.prepared == nil {
-		// A new attempt would take a fresh nonce while an untracked
-		// transaction can still change the record. Resending an existing
-		// attempt is still allowed.
+	if blocked && (rev.prepared == nil || rev.sentIndex(rev.prepared) < 0) {
+		// No first send while an untracked transaction can still change the
+		// record: neither a new attempt nor one prepared earlier and never
+		// sent. Resending an attempt already sent is still allowed; it holds
+		// its nonce either way.
 		return false, fmt.Errorf("not preparing a publish for %s: a transaction we do not track is in flight; retrying",
 			rev.desired.Label)
 	}
@@ -556,8 +566,8 @@ func (p *PublisherV2) process(ctx context.Context, id [32]byte) (bool, error) {
 // do not track was in flight when the pass began. Then nothing is confirmed:
 // confirm would record the key even if a newer Enqueue had arrived meanwhile,
 // and that record would let snapshot skip the next read after the untracked
-// transaction mines. The error keeps the workload in the rate-limited queue,
-// so it keeps reading the chain until the gap closes.
+// transaction mines. The error sends the workload back through the
+// rate-limited queue, so its next pass reads the chain again.
 func (p *PublisherV2) confirmUnlessBlocked(id [32]byte, rev workloadState, blocked bool) (bool, error) {
 	if blocked {
 		return false, fmt.Errorf("record matches, but a transaction we do not track is in flight; not confirming, re-reading")
@@ -584,8 +594,10 @@ func (p *PublisherV2) finish(id [32]byte, again bool) (bool, error) {
 	return false, nil
 }
 
-// untrackedInFlight reports whether the node holds a transaction of ours that
-// no workload tracks. A failed read counts as one: it fails closed.
+// untrackedInFlight reports whether the node's nonces show a transaction of
+// ours at a nonce that no workload's sent handle holds. It sees only what this
+// node counts in its pending nonce (executable transactions in its mempool).
+// A failed read counts as one: it fails closed.
 func (p *PublisherV2) untrackedInFlight(ctx context.Context, label string) bool {
 	latest, pending, err := p.chain.InFlight(ctx)
 	if err != nil {
@@ -699,6 +711,16 @@ func (p *PublisherV2) forgetConfirmed(id [32]byte, seq uint64) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	if st, ok := p.state[id]; ok && st.seq == seq {
+		st.confirmed = nil
+	}
+}
+
+// dropConfirmed drops the confirmation whatever revision is desired. Like
+// forgetConfirmed, it only makes the next pass read the chain.
+func (p *PublisherV2) dropConfirmed(id [32]byte) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if st, ok := p.state[id]; ok {
 		st.confirmed = nil
 	}
 }

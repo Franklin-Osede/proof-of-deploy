@@ -319,3 +319,100 @@ func TestRollbackDuringBlockedPassDoesNotConfirm(t *testing.T) {
 			holdsA, err == nil && oc.Exists && oc.Key == keyB, p.queue.Len())
 	}
 }
+
+// TestBlockedPassDropsEarlierConfirmation (found in the T6 re-check): A is
+// confirmed by an unblocked pass while an older attempt B is still unresolved.
+// B then reverts, and an untracked transaction C appears. The blocked pass must
+// not leave A's earlier confirmation in place: with B gone, snapshot would skip
+// the workload and C's write would go unseen.
+func TestBlockedPassDropsEarlierConfirmation(t *testing.T) {
+	p, c, s, script := zeroDelayPublisher(t)
+	revA := desired("api", 0x71, "uid-1")
+	revB := desired("api", 0x72, "uid-1")
+	keyA, keyB := p.revisionKey(revA), p.revisionKey(revB)
+	id := mustID(t, revA)
+	ctx := context.Background()
+	sigA := s.sign(t, p, revA)
+
+	// B is sent at nonce 0 and its outcome stays unknown.
+	c.waitOut = WaitUnknown
+	_ = p.Enqueue(revB)
+	drainQueue(ctx, p, 1)
+	if c.sends != 1 {
+		t.Fatalf("setup: B not sent: sends %d", c.sends)
+	}
+	hashB := c.prepared[0].Hash()
+
+	// A is desired and already on chain. Nonce 0 is B's, so the pass is not
+	// blocked and A is confirmed; B keeps the workload queued.
+	script.set(0, 1, nil)
+	c.setRecord(keyA, sigA)
+	_ = p.Enqueue(revA)
+	drainQueue(ctx, p, 1)
+	if k := confirmedKey(p, id); k == nil || *k != keyA {
+		t.Fatalf("setup: A not confirmed: %v", k)
+	}
+
+	// B reverts (nonce 0 is used) and an untracked C is in flight at nonce 1.
+	c.waitFor = func(tx PreparedTx) WaitOutcome {
+		if tx.Hash() == hashB {
+			return WaitReverted
+		}
+		return WaitMinedSuccess
+	}
+	script.set(1, 2, nil)
+	drainQueue(ctx, p, 3)
+	if p.queue.Len() != 1 {
+		t.Fatalf("workload left the queue while C was in flight: length %d", p.queue.Len())
+	}
+
+	// C mines: it wrote B. The gap closes.
+	c.setRecord(keyB, s.sign(t, p, revB))
+	script.set(2, 2, nil)
+	c.onWait = func(c *fakeChain, _ PreparedTx) { c.setRecord(keyA, sigA) }
+	drainQueue(ctx, p, 10)
+
+	oc, _ := c.Latest(ctx, id)
+	if !oc.Exists || oc.Key != keyA || p.queue.Len() != 0 {
+		t.Fatalf("after C wrote B the chain holds A: %v, queued %d", oc.Exists && oc.Key == keyA, p.queue.Len())
+	}
+}
+
+// TestBlockedPassDoesNotFirstSendPreparedAttempt (found in the T6 re-check):
+// an attempt is prepared but its first Send fails, so nothing was sent. While
+// an untracked transaction is in flight, that attempt must not be sent for the
+// first time. Once the gap closes it is sent, without preparing another.
+func TestBlockedPassDoesNotFirstSendPreparedAttempt(t *testing.T) {
+	p, c, s, script := zeroDelayPublisher(t)
+	rev := desired("api", 0x81, "uid-1")
+	key := p.revisionKey(rev)
+	id := mustID(t, rev)
+	ctx := context.Background()
+	sig := s.sign(t, p, rev)
+
+	c.sendErr = errors.New("connection refused")
+	_ = p.Enqueue(rev)
+	drainQueue(ctx, p, 1)
+	if c.prepares != 1 || c.sends != 1 {
+		t.Fatalf("setup: prepares %d, sends %d; want 1, 1", c.prepares, c.sends)
+	}
+
+	c.sendErr = nil
+	script.set(0, 1, nil)
+	c.onWait = func(c *fakeChain, _ PreparedTx) { c.setRecord(key, sig) }
+	drainQueue(ctx, p, 5)
+	if c.sends != 1 {
+		t.Fatalf("an attempt never sent was sent %d time(s) while an untracked transaction was in flight", c.sends-1)
+	}
+	if p.queue.Len() != 1 {
+		t.Fatalf("workload left the queue while blocked: length %d", p.queue.Len())
+	}
+
+	script.set(1, 1, nil)
+	drainQueue(ctx, p, 10)
+	oc, _ := c.Latest(ctx, id)
+	if !oc.Exists || oc.Key != key || c.prepares != 1 || c.sends != 2 || p.queue.Len() != 0 {
+		t.Fatalf("after the gap closed: on chain %v, prepares %d, sends %d, queued %d; want true, 1, 2, 0",
+			oc.Exists && oc.Key == key, c.prepares, c.sends, p.queue.Len())
+	}
+}
