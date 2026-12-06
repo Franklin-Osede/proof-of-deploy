@@ -1,5 +1,8 @@
 # proof-of-deploy
 
+[![CI](https://github.com/Franklin-Osede/proof-of-deploy/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Franklin-Osede/proof-of-deploy/actions/workflows/ci.yml)
+[![License: Apache 2.0](https://img.shields.io/badge/license-Apache%202.0-blue.svg)](LICENSE)
+
 A Kubernetes operator that observes `apps/v1` Deployments, hashes a normalized
 subset of each converged Deployment's configuration, signs that hash with an AWS
 KMS key, and records the signature in a registry contract on an EVM chain. A
@@ -16,6 +19,35 @@ cluster and checks it against the on-chain record.
 > [What PASS means](#what-pass-means) for exactly what a `PASS` claims,
 > [Known gaps](#known-gaps) for what is missing, and [SECURITY.md](SECURITY.md)
 > before reporting anything.
+
+---
+
+## Why
+
+After an incident, an auditor or an on-call engineer often needs to answer:
+"is the Deployment configuration in the cluster now the one that was observed
+and signed when it rolled out, and can I check that without trusting only the
+cluster?" Cluster state and its audit logs live inside the system under
+question. proof-of-deploy signs each converged Deployment configuration with a
+key held in AWS KMS and records the signature on an EVM chain, outside the
+cluster, so someone else can verify it later with the public key and an RPC
+endpoint.
+
+The main design work is in deciding what a successful check can and cannot
+claim, and in writing that down: see [What PASS means](#what-pass-means),
+[Trust boundary](#trust-boundary) and [Known gaps](#known-gaps).
+
+## At a glance
+
+| | |
+|---|---|
+| Operator | Go, controller-runtime, read-only watch on Deployments, attests only converged rollouts |
+| Signing | AWS KMS, P-256 key that never leaves KMS, over a versioned, domain-separated envelope |
+| Record | `AttestationRegistryV2` Solidity contract (Hardhat), latest record per cluster and workload |
+| Verifier | `pod-verify` CLI recomputes the hash from the live cluster: PASS, FAIL or undecided, with distinct exit codes |
+| Protocol | Hash protocol v2 with golden vectors, re-derived in CI by an independent Python implementation |
+| Evidence | `make demo`: kind + LocalStack + local Hardhat chain, attest, tamper, revert; runs in CI |
+| Decisions | [ADR 0001](docs/adr/0001-hash-protocol-v2.md), [ADR 0002](docs/adr/0002-v2-encoding-and-verifier-contract.md) |
 
 ---
 
@@ -492,6 +524,12 @@ Verify against the code before relying on this list.
 record the protocol design. ADR 0002 was amended during implementation, and
 each amendment is marked where it appears. [CHANGELOG.md](CHANGELOG.md) lists
 what changed since the last release.
+
+## Author
+
+Built by Franklin Osede, platform and DevOps engineer.
+[LinkedIn](https://www.linkedin.com/in/franklinosede/) ·
+[GitHub](https://github.com/Franklin-Osede)
 
 ## License
 
